@@ -34,18 +34,25 @@ impl Workspace {
                 .ok()
                 .map(|value| value.trim_end().to_owned())
         };
-        let paths = git(&[
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--git-common-dir",
-        ]);
+        // `--path-format=absolute` needs git 2.31; older git echoes the flag
+        // back as a path. The common directory may be relative to `cwd`.
+        let paths = git(&["rev-parse", "--show-toplevel", "--git-common-dir"]);
         let mut paths = paths.as_deref().unwrap_or_default().lines();
         let root = paths
             .next()
             .map(str::to_owned)
             .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
-        let project = paths.next().unwrap_or(&root).to_owned();
+        let project = paths.next().map_or_else(
+            || root.clone(),
+            |common| {
+                let common = canonical.join(common);
+                common
+                    .canonicalize()
+                    .unwrap_or(common)
+                    .to_string_lossy()
+                    .into_owned()
+            },
+        );
         let head = git(&["rev-parse", "--verify", "HEAD"]);
         let git_ref =
             run_git(&["symbolic-ref", "--quiet", "HEAD"]).and_then(|mut output| {

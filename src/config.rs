@@ -19,8 +19,13 @@ pub struct Storage {
 impl Storage {
     pub fn resolve(override_dir: Option<PathBuf>) -> Result<Self> {
         let explicit_directory = override_dir.is_some();
+        // An empty variable is unset: as a path it would be the current directory.
         let directory = override_dir
-            .or_else(|| env::var_os("XDG_DATA_HOME").map(|path| PathBuf::from(path).join(NAME)))
+            .or_else(|| {
+                env::var_os("XDG_DATA_HOME")
+                    .filter(|path| !path.is_empty())
+                    .map(|path| PathBuf::from(path).join(NAME))
+            })
             .or_else(|| home().map(|path| path.join(".local/share").join(NAME)))
             .context("no data directory configured")?;
         let database = if explicit_directory {
@@ -61,6 +66,7 @@ fn home() -> Option<PathBuf> {
 
 fn database_setting() -> Result<Option<PathBuf>> {
     let Some(base) = env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| home().map(|path| path.join(".config")))
     else {
