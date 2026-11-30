@@ -1627,6 +1627,54 @@ fn first_hook_starts_the_worker_and_the_stop_command_shuts_it_down() {
 }
 
 #[test]
+fn the_worker_restarts_itself_when_its_executable_is_replaced() {
+    let workspace = Workspace::new();
+    let installed = workspace.temp.path().join("mib");
+    std::fs::copy(env!("CARGO_BIN_EXE_mib"), &installed).unwrap();
+    let mut child = Command::new(&installed)
+        .env("MIB_DATA_DIR", workspace.temp.path().join("data"))
+        .env("MIB_SUMMARIES", "off")
+        .current_dir(&workspace.repo)
+        .args(["hook", "claude"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &json!({"cwd":workspace.repo,"session_id":"upgrade","hook_event_name":"SessionStart"}),
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+    let viewer = || {
+        serde_json::from_str::<Value>(&workspace.run(&["status"], None)).unwrap()["viewer_url"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let wait = |ready: &dyn Fn(&Option<String>) -> bool| {
+        for _ in 0..150 {
+            let url = viewer();
+            if ready(&url) {
+                return url;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        None
+    };
+    let before = wait(&|url| url.is_some());
+    // An upgrade puts a new file in place of the old one.
+    let upgrade = workspace.temp.path().join("mib.new");
+    std::fs::copy(env!("CARGO_BIN_EXE_mib"), &upgrade).unwrap();
+    std::fs::rename(&upgrade, &installed).unwrap();
+    let after = wait(&|url| url.is_some() && *url != before);
+    workspace.run(&["stop"], None);
+    assert!(before.is_some(), "the worker never started");
+    assert!(
+        after.is_some(),
+        "the worker did not restart as the new file"
+    );
+}
+
+#[test]
 fn new_claude_session_shows_colored_worktree_history_to_the_user() {
     let workspace = Workspace::new();
     workspace.seed();
