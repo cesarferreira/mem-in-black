@@ -210,7 +210,10 @@ pub fn install(data: &Path, spec: &Spec, show_progress: bool) -> Result<PathBuf>
             .call()
             .with_context(|| format!("downloading {url}"))?;
         let mut reader = response.body_mut().with_config().limit(size + 1).reader();
-        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        // A fixed name: an interrupted download is overwritten by the next
+        // one instead of leaving a partial file behind each time.
+        let part = dir.join(format!("{file}.part"));
+        let mut temp = fs::File::create(&part)?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0; 1 << 20];
         let mut written = 0u64;
@@ -234,7 +237,7 @@ pub fn install(data: &Path, spec: &Spec, show_progress: bool) -> Result<PathBuf>
             "{file} from {} failed verification (expected {digest}, got {actual})",
             spec.repo
         );
-        temp.persist(&path)?;
+        fs::rename(&part, &path)?;
     }
     progress.finish();
     Ok(dir)
