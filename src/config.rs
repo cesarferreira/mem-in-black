@@ -61,6 +61,12 @@ impl Storage {
     }
 }
 
+/// Whether the feature switch `name` is on: every value but `0`, `false`,
+/// `off` and `no` leaves it on.
+pub fn enabled(name: &str) -> bool {
+    !matches!(env::var(name).as_deref(), Ok("0" | "false" | "off" | "no"))
+}
+
 fn home() -> Option<PathBuf> {
     env::var_os("HOME").map(PathBuf::from)
 }
