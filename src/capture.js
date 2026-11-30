@@ -52,8 +52,11 @@ function contentText(value) {
 }
 
 function boundedText(value) {
+  if (typeof value !== "string") return undefined;
   // A lone surrogate, from the cut or already in the text, would make JSON the hook cannot parse.
-  return typeof value === "string" ? value.slice(0, maxCaptureChars).toWellFormed() : undefined;
+  // Runtimes before Node 20 have no toWellFormed: there, only the cut is repaired.
+  const cut = value.slice(0, maxCaptureChars);
+  return cut.toWellFormed?.() ?? cut.replace(/[\uD800-\uDBFF]$/, "");
 }
 
 function withoutFileContents(prompt) {
