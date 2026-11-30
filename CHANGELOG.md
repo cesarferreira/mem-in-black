@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-11-30
+
+### 🚀 Features
+
+- The worker restarts itself after mib is upgraded ([#34](https://github.com/cesarferreira/mem-in-black/issues/34))
 ## [0.3.2] - 2026-11-30
 
 ### 🐛 Bug Fixes
