@@ -640,7 +640,7 @@ fn installer_preserves_existing_config_and_is_idempotent() {
     let codex = home.join(".codex");
     std::fs::create_dir_all(&claude).unwrap();
     std::fs::create_dir_all(&codex).unwrap();
-    std::fs::write(claude.join("settings.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"other-hook"}]}]},"model":"custom"}"#).unwrap();
+    std::fs::write(claude.join("settings.json"), r#"{"zeta":1,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"other-hook"}]}]},"model":"custom"}"#).unwrap();
     std::fs::write(
         codex.join("config.toml"),
         "model = 'custom'\n\n[mcp_servers.other]\ncommand = 'other'\n",
@@ -649,6 +649,12 @@ fn installer_preserves_existing_config_and_is_idempotent() {
     for _ in 0..2 {
         workspace.run(&["install", "--home", home.to_str().unwrap()], None);
     }
+    let written = std::fs::read_to_string(claude.join("settings.json")).unwrap();
+    assert!(
+        written.find("\"zeta\"") < written.find("\"hooks\"")
+            && written.find("\"hooks\"") < written.find("\"model\""),
+        "the user's key order is kept: {written}"
+    );
     let claude_settings: Value =
         serde_json::from_slice(&std::fs::read(claude.join("settings.json")).unwrap()).unwrap();
     assert_eq!(claude_settings["model"], "custom");
