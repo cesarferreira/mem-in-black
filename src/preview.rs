@@ -26,10 +26,7 @@ impl Color {
 }
 
 pub fn startup_enabled() -> bool {
-    !matches!(
-        env::var("MIB_STARTUP_PREVIEW").as_deref(),
-        Ok("0" | "false" | "off")
-    )
+    crate::config::enabled("MIB_STARTUP_PREVIEW")
 }
 
 pub fn color_allowed() -> bool {

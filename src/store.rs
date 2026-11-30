@@ -1,6 +1,5 @@
 use crate::{config::Storage, workspace::Workspace};
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
@@ -150,7 +149,7 @@ struct DatabaseGuard<'a>(&'a File);
 
 impl Drop for DatabaseGuard<'_> {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(self.0);
+        let _ = self.0.unlock();
     }
 }
 
@@ -204,7 +203,7 @@ impl Store {
         }
         let schema_lock = open_lock(&storage.database_lock("schema.lock"))?;
         let write_lock = open_lock(&storage.database_lock("write.lock"))?;
-        FileExt::lock_shared(&schema_lock)?;
+        schema_lock.lock_shared()?;
         let mut db = connect(db_path)?;
         let existing = rollback
             .then(|| lock_database(&write_lock, false))
@@ -217,8 +216,8 @@ impl Store {
         );
         if version < SCHEMA {
             drop(db);
-            FileExt::unlock(&schema_lock)?;
-            FileExt::lock_exclusive(&schema_lock)?;
+            schema_lock.unlock()?;
+            schema_lock.lock()?;
             let _write = lock_database(&write_lock, true)?;
             db = connect(db_path)?;
             let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -472,7 +471,7 @@ impl Store {
         // before waiting for exclusive access to make the change.
         drop(db);
         let schema_lock = open_lock(&storage.database_lock("schema.lock"))?;
-        FileExt::lock_exclusive(&schema_lock)?;
+        schema_lock.lock()?;
         let guard = lock_database(&lock, true)?;
         let db = connect(&storage.database)?;
         let statement = if rollback {
@@ -2070,9 +2069,9 @@ fn open_lock(path: &Path) -> Result<File> {
 
 fn lock_database(file: &File, exclusive: bool) -> Result<DatabaseGuard<'_>> {
     if exclusive {
-        FileExt::lock_exclusive(file)?;
+        file.lock()?;
     } else {
-        FileExt::lock_shared(file)?;
+        file.lock_shared()?;
     }
     Ok(DatabaseGuard(file))
 }
