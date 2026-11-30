@@ -47,6 +47,7 @@ pub fn install(
             .is_none()
             .then(|| std::env::var_os(variable))
             .flatten()
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(name))
     };
@@ -313,6 +314,7 @@ fn opencode_config_dir(home: &Path, read_environment: bool) -> PathBuf {
     read_environment
         .then(|| std::env::var_os("XDG_CONFIG_HOME"))
         .flatten()
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"))
         .join("opencode")
@@ -334,7 +336,7 @@ fn omp_agent_dir(home: &Path, read_environment: bool) -> Result<PathBuf> {
     if profile.is_empty() || profile == "default" {
         return Ok(std::env::var_os("PI_CODING_AGENT_DIR")
             .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
+            .map(|path| expand_home(Path::new(&path), home))
             .unwrap_or_else(|| root.join("agent")));
     }
     let mut bytes = profile.bytes();

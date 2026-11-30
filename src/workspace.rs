@@ -34,12 +34,23 @@ impl Workspace {
                 .ok()
                 .map(|value| value.trim_end().to_owned())
         };
+        // Git before 2.31 does not know `--path-format` and echoes it back as
+        // the first line. Only then is the common directory read as it comes,
+        // relative to `cwd`, so current git keeps the paths records are stored under.
         let paths = git(&[
             "rev-parse",
             "--path-format=absolute",
             "--show-toplevel",
             "--git-common-dir",
-        ]);
+        ])
+        .filter(|paths| paths.starts_with('/'))
+        .or_else(|| {
+            let paths = git(&["rev-parse", "--show-toplevel", "--git-common-dir"])?;
+            let (root, common) = paths.split_once('\n')?;
+            let common = canonical.join(common);
+            let common = common.canonicalize().unwrap_or(common);
+            Some(format!("{root}\n{}", common.to_string_lossy()))
+        });
         let mut paths = paths.as_deref().unwrap_or_default().lines();
         let root = paths
             .next()
