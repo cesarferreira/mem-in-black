@@ -114,15 +114,22 @@ fn plural<'a>(count: i64, one: &'a str, many: &'a str) -> &'a str {
 }
 
 pub fn compact(value: i64) -> String {
+    // A value that would print as `1000.0k` is a million; likewise for `1000.0M`.
+    let scaled = |divisor: f64| format!("{:.1}", value as f64 / divisor);
     match value.abs() {
         0..1_000 => value.to_string(),
-        1_000..1_000_000 => trim(format!("{:.1}k", value as f64 / 1_000.0)),
-        _ => trim(format!("{:.1}M", value as f64 / 1_000_000.0)),
+        1_000..1_000_000 if !scaled(1_000.0).contains("1000.") => trim(scaled(1_000.0) + "k"),
+        1_000..1_000_000_000 if !scaled(1_000_000.0).contains("1000.") => {
+            trim(scaled(1_000_000.0) + "M")
+        }
+        _ => trim(scaled(1_000_000_000.0) + "B"),
     }
 }
 
 fn trim(text: String) -> String {
-    text.replace(".0k", "k").replace(".0M", "M")
+    text.replace(".0k", "k")
+        .replace(".0M", "M")
+        .replace(".0B", "B")
 }
 
 #[cfg(test)]
@@ -135,5 +142,10 @@ mod tests {
         assert_eq!(compact(1_000), "1k");
         assert_eq!(compact(38_420), "38.4k");
         assert_eq!(compact(2_500_000), "2.5M");
+        assert_eq!(compact(999_949), "999.9k");
+        assert_eq!(compact(999_999), "1M");
+        assert_eq!(compact(-999_999), "-1M");
+        assert_eq!(compact(999_999_999), "1B");
+        assert_eq!(compact(2_500_000_000), "2.5B");
     }
 }
