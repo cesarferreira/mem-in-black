@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA: i64 = 15;
+const SCHEMA: i64 = 16;
 /// A record delivered and ignored in this many sessions, and never used, is
 /// demoted from automatic recall.
 pub const DEMOTED_AFTER: i64 = 3;
@@ -432,6 +432,12 @@ impl Store {
                      CREATE TRIGGER IF NOT EXISTS knowledge_sources_delete AFTER DELETE ON events BEGIN
                        DELETE FROM knowledge_sources WHERE note_id = old.id OR event_id = old.id;
                      END;",
+                )?;
+            }
+            if version < 16 {
+                // Forgotten words leave the keyword index at once, not at its next merge.
+                migration.execute_batch(
+                    "INSERT INTO event_search(event_search, rank) VALUES('secure-delete', 1);",
                 )?;
             }
             migration.pragma_update(None, "user_version", SCHEMA)?;
@@ -1107,13 +1113,16 @@ impl Store {
         let mut removed = 0;
         // Tombstones are written for every id before anything is deleted:
         // forgetting a source deletes the facts that cite it, and a fact named
-        // later in the same call must still be found.
+        // later in the same call must still be found. A prompt, tool record or
+        // reply takes the summaries of its turn with it.
+        let mut targets = ids.to_vec();
         if tombstones {
-            for id in ids.iter().take(100) {
+            for id in ids {
                 tombstone(&transaction, *id)?;
+                targets.extend(forget_turn_summaries(&transaction, *id)?);
             }
         }
-        for id in ids.iter().take(100) {
+        for id in &targets {
             if tombstones {
                 let citing: Vec<i64> = transaction
                     .prepare_cached(
@@ -1174,7 +1183,8 @@ impl Store {
 
     /// Record a note and hide the records it corrects from search and recall.
     pub fn supersede(&self, note: Observation<'_>, replaces: &[i64]) -> Result<i64> {
-        self.supersede_with_sources(note, replaces, &[])
+        self.supersede_with_sources(note, replaces, &[])?
+            .context("a note without sources is always written")
     }
 
     /// Like [`Store::supersede`], and lists the summaries `sources` as the
@@ -1184,9 +1194,20 @@ impl Store {
         note: Observation<'_>,
         replaces: &[i64],
         sources: &[i64],
-    ) -> Result<i64> {
+    ) -> Result<Option<i64>> {
         let _guard = self.write_guard()?;
         let transaction = self.db.unchecked_transaction()?;
+        // A source forgotten since the caller read it must not live on in the note.
+        for source in sources {
+            let live: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE id = ?1)",
+                [source],
+                |row| row.get(0),
+            )?;
+            if !live {
+                return Ok(None);
+            }
+        }
         ensure!(
             self.insert(note, None)?,
             "a record with this key already exists"
@@ -1209,7 +1230,7 @@ impl Store {
             )?;
         }
         transaction.commit()?;
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// A project with at least `every` summaries newer than the last it was
@@ -1821,17 +1842,24 @@ impl Store {
     ) -> Result<()> {
         let _guard = self.write_guard()?;
         let transaction = self.db.unchecked_transaction()?;
-        let inserted = self.insert(summary, Some(anchor.created_at))?;
+        // A turn forgotten while it was being summarized gets no summary:
+        // forgetting any of its records leaves this tombstone.
+        let forgotten: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memory_meta WHERE key = 'forgotten:summary:' || ?1)",
+            [anchor.id],
+            |row| row.get(0),
+        )?;
+        let inserted = !forgotten && self.insert(summary, Some(anchor.created_at))?;
         if inserted {
             self.add_metric("observer_tokens", reported_tokens)?;
-        } else if replace {
+        } else if replace && !forgotten {
             transaction.execute(
                 "UPDATE events SET body = ?1
                  WHERE source = ?2 AND session = ?3 AND event_key = ?4 AND body != ?1",
                 params![summary.body, summary.source, summary.session, summary.key],
             )?;
         }
-        if inserted || replace || !index.marks.is_empty() {
+        if !forgotten && (inserted || replace || !index.marks.is_empty()) {
             let id: Option<i64> = transaction
                 .query_row(
                     "SELECT id FROM events WHERE source = ?1 AND session = ?2 AND event_key = ?3",
@@ -1920,16 +1948,45 @@ fn action_counter(source: &str, session: &str) -> String {
     format!("action:{source}:{session}")
 }
 
-/// Remembers the key of record `id` when it is a project fact, so that
-/// consolidation does not write the fact again.
+/// Remembers the key of record `id` when it is a project fact or a work
+/// summary, so that the worker does not write it again.
 fn tombstone(db: &Connection, id: i64) -> rusqlite::Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO memory_meta
            SELECT 'forgotten:' || event_key, 1 FROM events
-           WHERE id = ?1 AND source = 'mib' AND kind = 'note' AND event_key LIKE 'knowledge:%'",
+           WHERE id = ?1 AND ((source = 'mib' AND kind = 'note' AND event_key LIKE 'knowledge:%')
+             OR (kind = 'summary' AND event_key LIKE 'summary:%'))",
         [id],
     )?;
     Ok(())
+}
+
+/// The summaries of the turn that prompt, tool record or reply `id` belongs
+/// to: those of the session's replies from `id` up to its next prompt. Each
+/// reply gets a tombstone, so a summary still being written is dropped too.
+fn forget_turn_summaries(db: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    let replies: Vec<(i64, Option<i64>)> = db
+        .prepare_cached(
+            "SELECT a.id, s.id FROM events t
+             JOIN events a ON a.source = t.source AND a.session = t.session AND a.kind = 'assistant'
+               AND a.id >= t.id AND a.id < coalesce((
+                 SELECT min(p.id) FROM events p WHERE p.source = t.source AND p.session = t.session
+                   AND p.kind = 'prompt' AND p.id > t.id), 9223372036854775807)
+             LEFT JOIN events s ON s.source = a.source AND s.session = a.session
+               AND s.event_key = 'summary:' || a.id
+             WHERE t.id = ?1 AND t.kind IN ('prompt', 'tool', 'assistant')",
+        )?
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut summaries = Vec::new();
+    for (reply, summary) in replies {
+        db.execute(
+            "INSERT OR IGNORE INTO memory_meta VALUES ('forgotten:summary:' || ?1, 1)",
+            [reply],
+        )?;
+        summaries.extend(summary);
+    }
+    Ok(summaries)
 }
 
 /// Replaces the index rows of summary `id` with `files` and `commits`.
@@ -1966,6 +2023,8 @@ fn mark_summary(db: &Connection, id: i64, status: &str, by: Option<i64>) -> rusq
 fn connect(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_millis(900))?;
+    // Forgotten records are overwritten, not left readable on free pages.
+    db.pragma_update(None, "secure_delete", true)?;
     Ok(db)
 }
 
