@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA: i64 = 17;
+const SCHEMA: i64 = 18;
 /// A record delivered and ignored in this many sessions, and never used, is
 /// demoted from automatic recall.
 pub const DEMOTED_AFTER: i64 = 3;
@@ -445,6 +445,15 @@ impl Store {
                 migration.execute_batch(
                     "CREATE INDEX IF NOT EXISTS events_project
                        ON events(project, superseded_by, kind, source, session);",
+                )?;
+            }
+            if version < 18 {
+                // Forgetting a record deletes its deliveries by record id. One
+                // full index serves that and the judged-recall counts the
+                // partial index was for.
+                migration.execute_batch(
+                    "DROP INDEX IF EXISTS deliveries_judged;
+                     CREATE INDEX IF NOT EXISTS deliveries_event ON deliveries(event_id, used);",
                 )?;
             }
             migration.pragma_update(None, "user_version", SCHEMA)?;
@@ -1121,7 +1130,8 @@ impl Store {
         // Tombstones are written for every id before anything is deleted:
         // forgetting a source deletes the facts that cite it, and a fact named
         // later in the same call must still be found. A prompt, tool record or
-        // reply takes the summaries of its turn with it.
+        // reply takes the summaries of its turn with it; they are found through
+        // the session index, so nothing below scans the records.
         let mut targets = ids.to_vec();
         if tombstones {
             for id in ids {
@@ -1132,11 +1142,7 @@ impl Store {
         for id in &targets {
             if tombstones {
                 let citing: Vec<i64> = transaction
-                    .prepare_cached(
-                        "SELECT note_id FROM knowledge_sources WHERE event_id = ?1
-                         UNION SELECT k.note_id FROM events s JOIN knowledge_sources k ON k.event_id = s.id
-                         WHERE s.event_key = 'summary:' || ?1",
-                    )?
+                    .prepare_cached("SELECT note_id FROM knowledge_sources WHERE event_id = ?1")?
                     .query_map([id], |row| row.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 for fact in citing {
@@ -1144,15 +1150,8 @@ impl Store {
                     removed += transaction.execute("DELETE FROM events WHERE id = ?1", [fact])?;
                 }
             }
-            transaction.execute(
-                "DELETE FROM deliveries WHERE event_id = ?1
-                    OR event_id IN (SELECT id FROM events WHERE event_key = 'summary:' || ?1)",
-                [id],
-            )?;
-            removed += transaction.execute(
-                "DELETE FROM events WHERE id = ?1 OR event_key = 'summary:' || ?1",
-                [id],
-            )?;
+            transaction.execute("DELETE FROM deliveries WHERE event_id = ?1", [id])?;
+            removed += transaction.execute("DELETE FROM events WHERE id = ?1", [id])?;
         }
         let orphans: Vec<i64> = transaction
             .prepare(
