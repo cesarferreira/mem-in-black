@@ -48,10 +48,7 @@ Cite at least two entries per item and only ids that appear in the input. Use on
 
 /// Whether the pass may run: `MIB_CONSOLIDATE=0` turns it off.
 pub fn enabled() -> bool {
-    !matches!(
-        std::env::var("MIB_CONSOLIDATE").as_deref(),
-        Ok("0" | "false" | "off" | "no")
-    )
+    crate::config::enabled("MIB_CONSOLIDATE")
 }
 
 /// Whether `record` is a project fact.

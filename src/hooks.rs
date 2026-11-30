@@ -807,10 +807,7 @@ pub fn fts_query(words: &[String], conjunction: &str) -> String {
 }
 
 fn action_recall_enabled() -> bool {
-    !matches!(
-        std::env::var("MIB_ACTION_RECALL").as_deref(),
-        Ok("0" | "false" | "off")
-    )
+    crate::config::enabled("MIB_ACTION_RECALL")
 }
 
 /// Action recalls one session may receive.
@@ -1155,10 +1152,7 @@ fn recall(
 }
 
 fn adaptive_ranking_enabled() -> bool {
-    !matches!(
-        std::env::var("MIB_ADAPTIVE_RANKING").as_deref(),
-        Ok("0" | "false" | "off")
-    )
+    crate::config::enabled("MIB_ADAPTIVE_RANKING")
 }
 
 /// Candidates collected before the best [`RECALL_LIMIT`] are kept.

@@ -7,12 +7,11 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, SecondsFormat};
-use fs2::FileExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, Read, Write},
     path::Path,
     process::{Command, Stdio},
     sync::{
@@ -38,10 +37,10 @@ fn lock_file(data: &Storage) -> Result<File> {
 }
 
 fn try_lock(file: &File) -> Result<bool> {
-    match FileExt::try_lock_exclusive(file) {
+    match file.try_lock() {
         Ok(()) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }
 
