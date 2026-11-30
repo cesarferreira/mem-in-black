@@ -319,7 +319,7 @@ fn main() -> Result<()> {
                 let spec = embed::configured(&data.directory)?;
                 let records: i64 = store.counts()?.values().sum();
                 let embedded = match spec {
-                    Some(spec) => store.vectors(&spec.vector_key())?.len(),
+                    Some(spec) => store.vector_count(&spec.vector_key())?,
                     None => 0,
                 };
                 println!(
