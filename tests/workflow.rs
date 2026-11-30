@@ -2173,6 +2173,34 @@ fn a_correction_hides_the_outdated_record_and_forget_removes_derived_summaries()
 }
 
 #[test]
+fn forgetting_a_prompt_removes_its_summary_and_the_worker_does_not_rebuild_it() {
+    let workspace = Workspace::new();
+    workspace.seed();
+    workspace.run(&["observe"], None);
+    let records = || -> Vec<Value> {
+        workspace
+            .run(&["export"], None)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let prompt = records()
+        .into_iter()
+        .find(|row| row["kind"] == "prompt")
+        .unwrap();
+    let forgot = workspace.run(&["forget", &prompt["id"].to_string()], None);
+    assert_eq!(forgot.trim(), "Forgot 2 records.");
+    assert!(records().iter().all(|row| row["kind"] != "summary"));
+    // A summary-format upgrade sends the worker over every reply again.
+    rusqlite::Connection::open(workspace.temp.path().join("data/memory.sqlite3"))
+        .unwrap()
+        .execute("DELETE FROM memory_meta WHERE key = 'observe_cursor'", [])
+        .unwrap();
+    workspace.run(&["observe"], None);
+    assert!(records().iter().all(|row| row["kind"] != "summary"));
+}
+
+#[test]
 fn a_version_three_database_upgrades_and_keeps_its_records() {
     let workspace = Workspace::new();
     let data = workspace.temp.path().join("data");
@@ -2242,7 +2270,7 @@ fn a_version_three_database_upgrades_and_keeps_its_records() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
     let export = workspace.run(&["export"], None);
     assert!(
         export.contains(r#""body":"Bash command: gh pr view 1\nResult:\nMERGED""#),
