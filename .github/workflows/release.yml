@@ -20,10 +20,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The oldest hosted image: a binary linked there runs on any newer glibc.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-26.04
+            os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-26.04-arm
+            os: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
             os: macos-15
 
