@@ -28,6 +28,11 @@ pub fn process_one(
     let Some(anchor) = store.observe_next()? else {
         return Ok(false);
     };
+    // A forgotten turn is not distilled or sent to the model again.
+    if store.fact_forgotten(&format!("summary:{}", anchor.id))? {
+        store.skip_observation(&anchor)?;
+        return Ok(true);
+    }
     let refreshing = anchor.id <= refresh_until;
     if refreshing
         && store.summary_of(&anchor)?.is_some_and(|summary| {
