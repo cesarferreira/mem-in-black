@@ -394,14 +394,29 @@ impl Semantic {
                 while self.waiting_queries.load(Ordering::Acquire) > 0 {
                     thread::sleep(Duration::from_millis(5));
                 }
-                let vector = {
+                let embedded = {
                     let guard = self.embedder.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(embedder) = guard.as_ref() else {
                         break;
                     };
                     embedder
-                        .embed_documents(&[crate::hooks::cut(&body, 4000)])?
-                        .remove(0)
+                        .embed_documents(&[crate::hooks::cut(&body, 4000)])
+                        .map(|vectors| vectors.into_iter().next())
+                };
+                // The cursor moves past a record the model cannot embed, so it
+                // does not hold back every later one; the next index rebuild
+                // tries it again. A failed write leaves the cursor for a retry.
+                let vector = match embedded {
+                    Ok(Some(vector)) => vector,
+                    Ok(None) => {
+                        cursor = id;
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!("Mem in Black embeddings: record {id}: {error:#}");
+                        cursor = id;
+                        continue;
+                    }
                 };
                 store.save_vectors(&spec.vector_key(), &[(id, embed::to_bytes(&vector))])?;
                 cursor = id;
