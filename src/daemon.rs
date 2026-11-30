@@ -338,12 +338,16 @@ impl Semantic {
         };
         load()?;
         let mut rebuilt = Instant::now() - Duration::from_secs(3600);
+        // The last record embedded: the search for the next ones starts after
+        // it, not at the first record. Each index rebuild starts over.
+        let mut cursor = 0;
         // One pass of the loop. An error, such as a busy database, is retried:
         // ending the thread would keep the model loaded and leave new records
         // without vectors.
         let mut pass = || -> Result<()> {
             // Reload from storage now and then so forgotten records leave the index.
             if rebuilt.elapsed() > Duration::from_secs(600) {
+                cursor = 0;
                 let mut index = Index::default();
                 for (id, workspace, project, vector) in store.vectors(&spec.vector_key())? {
                     index.insert(id, workspace, project, embed::from_bytes(&vector));
@@ -376,7 +380,7 @@ impl Semantic {
                 release_memory();
                 return Ok(());
             }
-            let batch = store.unembedded(&spec.vector_key(), 16)?;
+            let batch = store.unembedded(&spec.vector_key(), cursor, 16)?;
             if batch.is_empty() {
                 thread::sleep(Duration::from_millis(500));
                 return Ok(());
@@ -400,6 +404,7 @@ impl Semantic {
                         .remove(0)
                 };
                 store.save_vectors(&spec.vector_key(), &[(id, embed::to_bytes(&vector))])?;
+                cursor = id;
                 self.index
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
