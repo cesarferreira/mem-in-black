@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA: i64 = 16;
+const SCHEMA: i64 = 17;
 /// A record delivered and ignored in this many sessions, and never used, is
 /// demoted from automatic recall.
 pub const DEMOTED_AFTER: i64 = 3;
@@ -438,6 +438,14 @@ impl Store {
                 // Forgotten words leave the keyword index at once, not at its next merge.
                 migration.execute_batch(
                     "INSERT INTO event_search(event_search, rank) VALUES('secure-delete', 1);",
+                )?;
+            }
+            if version < 17 {
+                // Prompt recall counts a project's records on every prompt;
+                // this index answers that without reading the records.
+                migration.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS events_project
+                       ON events(project, superseded_by, kind, source, session);",
                 )?;
             }
             migration.pragma_update(None, "user_version", SCHEMA)?;
@@ -1321,18 +1329,29 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Records without a vector from `model`, oldest first.
-    pub fn unembedded(&self, model: &str, limit: usize) -> Result<Vec<PendingText>> {
+    /// Records after `after` without a vector from `model`, oldest first.
+    pub fn unembedded(&self, model: &str, after: i64, limit: usize) -> Result<Vec<PendingText>> {
         let _guard = self.read_guard()?;
-        let mut statement = self.db.prepare(
+        let mut statement = self.db.prepare_cached(
             "SELECT e.id, e.workspace, e.project, e.body FROM events e
-             WHERE NOT EXISTS (SELECT 1 FROM vectors v WHERE v.event_id = e.id AND v.model = ?1)
-             ORDER BY e.id LIMIT ?2",
+             WHERE e.id > ?2
+               AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.event_id = e.id AND v.model = ?1)
+             ORDER BY e.id LIMIT ?3",
         )?;
-        let rows = statement.query_map(params![model, limit as i64], |row| {
+        let rows = statement.query_map(params![model, after, limit as i64], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many records have a vector from `model`.
+    pub fn vector_count(&self, model: &str) -> Result<i64> {
+        let _guard = self.read_guard()?;
+        Ok(self.db.query_row(
+            "SELECT count(*) FROM vectors v JOIN events e ON e.id = v.event_id WHERE v.model = ?1",
+            [model],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn save_vectors(&self, model: &str, vectors: &[(i64, Vec<u8>)]) -> Result<()> {
