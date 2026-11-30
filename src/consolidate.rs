@@ -388,7 +388,10 @@ fn parse_conventions(text: &str, allowed: &HashSet<i64>) -> Result<Vec<(String, 
         sources.dedup();
         if sources.len() >= 2
             && sources.iter().all(|id| allowed.contains(id))
-            && !kept.iter().any(|(seen, _)| *seen == sentence)
+            // The key is built from the lower-case text: two spellings are one fact.
+            && !kept
+                .iter()
+                .any(|(seen, _)| seen.to_lowercase() == sentence.to_lowercase())
         {
             kept.push((sentence, sources));
         }
@@ -511,7 +514,7 @@ pub fn batch(store: &Store, data: &Path, settings: &Settings) -> Result<bool> {
             continue;
         }
         let replaced: Vec<i64> = earlier.iter().map(|(_, record)| record.id).collect();
-        store.supersede_with_sources(
+        let saved = store.supersede_with_sources(
             Observation {
                 source: "mib",
                 session: &session,
@@ -525,7 +528,7 @@ pub fn batch(store: &Store, data: &Path, settings: &Settings) -> Result<bool> {
             &replaced,
             &fact.sources,
         )?;
-        written += 1;
+        written += usize::from(saved.is_some());
     }
     // A check that has not run lately is no longer how the project is checked.
     // A convention is keyed by the model's wording, so once the model has
@@ -702,6 +705,7 @@ mod tests {
  {"text":"Strings are not ids.","sources":["1","2"]},
  {"text":"","sources":[1,2]},
  {"text":"Retries live in one module.","sources":[2,3]},
+ {"text":"retries live in ONE module.","sources":[2,3]},
  {"sources":[1,2]}]"#;
         assert_eq!(
             parse_conventions(text, &allowed).unwrap(),
