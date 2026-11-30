@@ -269,6 +269,31 @@ fn a_summary_links_the_test_even_after_a_long_tool_log() {
 }
 
 #[test]
+fn a_turn_with_more_tool_calls_than_the_worker_reads_keeps_its_request() {
+    let workspace = Workspace::new();
+    workspace.hook(
+        "codex",
+        "long",
+        "UserPromptSubmit",
+        json!({"turn_id":"turn", "prompt":"Audit the reconnect module"}),
+    );
+    for index in 0..70 {
+        workspace.hook("codex", "long", "PostToolUse", json!({"turn_id":"turn", "tool_use_id":format!("read-{index}"), "tool_name":"Read", "tool_input":{"file_path":format!("src/file_{index}.rs")}}));
+    }
+    workspace.hook(
+        "codex",
+        "long",
+        "Stop",
+        json!({"turn_id":"turn", "last_assistant_message":"The module is sound."}),
+    );
+    workspace.run(&["observe"], None);
+    let row: Value =
+        serde_json::from_str(workspace.run(&["export"], None).lines().last().unwrap()).unwrap();
+    let body = row["body"].as_str().unwrap();
+    assert!(body.contains("Audit the reconnect module"), "{body}");
+}
+
+#[test]
 fn unrelated_prompt_gets_no_context_and_private_text_is_not_searchable() {
     let workspace = Workspace::new();
     workspace.seed();

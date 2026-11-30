@@ -45,7 +45,11 @@ pub fn process_one(
         store.skip_observation(&anchor)?;
         return Ok(true);
     }
-    let records = store.related(&anchor, None, true, 60)?;
+    let mut records = store.related(&anchor, None, true, 60)?;
+    // A turn longer than this window still opens with its prompt.
+    if records.iter().all(|record| record.kind != "prompt") {
+        records.extend(store.related(&anchor, Some("prompt"), true, 1)?);
+    }
     let mut sources = Vec::new();
     for record in &records {
         if record.kind == "summary" {
