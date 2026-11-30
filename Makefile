@@ -35,7 +35,7 @@ ci: lint test
 # Run clippy and check
 check:
 	cargo check
-	cargo clippy -- -D warnings
+	cargo clippy --all-targets -- -D warnings
 
 # Format code
 fmt:
@@ -44,7 +44,7 @@ fmt:
 # Lint (check formatting)
 lint:
 	cargo fmt -- --check
-	cargo clippy -- -D warnings
+	cargo clippy --all-targets -- -D warnings
 
 # Run with arguments (usage: make run ARGS="status")
 run:
