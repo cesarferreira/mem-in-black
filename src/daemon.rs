@@ -184,7 +184,48 @@ fn run_in_background() {
     }
 }
 
+/// Waits until the worker's executable has been replaced by one that runs,
+/// as an upgrade does. Returns false when the executable cannot be watched.
+fn wait_for_upgrade(exe: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let signature = |path: &Path| {
+        fs::metadata(path)
+            .ok()
+            .map(|file| (file.ino(), file.mtime(), file.mtime_nsec(), file.len()))
+    };
+    let Some(started) = signature(exe) else {
+        return false;
+    };
+    let (mut previous, mut rejected) = (Some(started), None);
+    loop {
+        thread::sleep(Duration::from_secs(2));
+        let current = signature(exe);
+        // The same for two polls, so an installer still writing it is not run;
+        // a file that fails to run is not tried again until it changes.
+        if current.is_some()
+            && current != Some(started)
+            && current == previous
+            && current != rejected
+        {
+            let runs = Command::new(exe)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if runs {
+                return true;
+            }
+            rejected = current;
+        }
+        previous = current;
+    }
+}
+
 pub fn run(data: &Storage) -> Result<()> {
+    // Read before any upgrade: Linux reports a replaced executable as deleted.
+    let exe = std::env::current_exe()?;
     let lock = lock_file(data)?;
     if !try_lock(&lock)? {
         return Ok(());
@@ -201,7 +242,7 @@ pub fn run(data: &Storage) -> Result<()> {
             ..Default::default()
         }
     });
-    let server = Server::http("127.0.0.1:0").map_err(|error| anyhow!(error))?;
+    let server = Arc::new(Server::http("127.0.0.1:0").map_err(|error| anyhow!(error))?);
     let address = server
         .server_addr()
         .to_ip()
@@ -274,6 +315,19 @@ pub fn run(data: &Storage) -> Result<()> {
         });
     }
 
+    // An upgraded executable ends the request loop below, and the worker
+    // then starts again as the new version.
+    let upgraded = Arc::new(AtomicBool::new(false));
+    {
+        let (server, upgraded, exe) = (server.clone(), upgraded.clone(), exe.clone());
+        thread::spawn(move || {
+            if wait_for_upgrade(&exe) {
+                upgraded.store(true, Ordering::Release);
+                server.unblock();
+            }
+        });
+    }
+
     for request in server.incoming_requests() {
         if handle(request, &store, &semantic, &address.to_string(), &token) {
             break;
@@ -281,6 +335,12 @@ pub fn run(data: &Storage) -> Result<()> {
     }
     let _ = fs::remove_file(data.directory.join(URL));
     drop(lock);
+    if upgraded.load(Ordering::Acquire) {
+        use std::os::unix::process::CommandExt;
+        // The same process, arguments and terminal, running the new version.
+        let error = Command::new(&exe).args(std::env::args_os().skip(1)).exec();
+        return Err(error).context("restarting the worker after an upgrade");
+    }
     Ok(())
 }
 

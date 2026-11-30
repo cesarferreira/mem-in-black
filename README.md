@@ -64,7 +64,8 @@ hooks and MCP servers. Restart your agents afterwards. Codex asks you to trust
 the hooks once.
 
 > [!TIP]
-> Upgrading? Run `mib stop` first to stop the old worker.
+> Upgrading? The worker restarts itself a few seconds after `mib` is replaced.
+> Restart your agents so their MCP servers use the new version too.
 
 | Agent | Capture | MCP | Configured |
 | --- | --- | --- | --- |
