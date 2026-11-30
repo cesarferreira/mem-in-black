@@ -448,9 +448,12 @@ impl Store {
                 )?;
             }
             if version < 18 {
-                // Forgetting a record deletes its deliveries by record id.
+                // Forgetting a record deletes its deliveries by record id. One
+                // full index serves that and the judged-recall counts the
+                // partial index was for.
                 migration.execute_batch(
-                    "CREATE INDEX IF NOT EXISTS deliveries_event ON deliveries(event_id);",
+                    "DROP INDEX IF EXISTS deliveries_judged;
+                     CREATE INDEX IF NOT EXISTS deliveries_event ON deliveries(event_id, used);",
                 )?;
             }
             migration.pragma_update(None, "user_version", SCHEMA)?;

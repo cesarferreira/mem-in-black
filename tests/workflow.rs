@@ -3125,7 +3125,7 @@ fn a_version_ten_database_gets_its_summary_index_backfilled() {
              DROP TABLE summary_files;
              DROP TABLE summary_commits;
              ALTER TABLE deliveries DROP COLUMN \"trigger\";
-             DROP INDEX deliveries_judged;
+             DROP INDEX deliveries_event;
              ALTER TABLE deliveries DROP COLUMN used;
              PRAGMA user_version=10;",
         )
