@@ -222,9 +222,10 @@ pub fn run(data: &Storage) -> Result<()> {
         // waiting, each at most every 30 seconds.
         let mut judged = None::<Instant>;
         let mut consolidated = None::<Instant>;
+        let mut failures = 0;
         loop {
             match observer::process_one(&store, &worker_data.directory, &settings, refresh) {
-                Ok(true) => {}
+                Ok(true) => failures = 0,
                 Ok(false) => {
                     if judged.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
                         judged = Some(Instant::now());
@@ -244,7 +245,18 @@ pub fn run(data: &Storage) -> Result<()> {
                     }
                     thread::sleep(Duration::from_secs(2));
                 }
-                Err(_) => thread::sleep(Duration::from_secs(5)),
+                Err(error) => {
+                    eprintln!("Mem in Black summary: {error:#}");
+                    failures += 1;
+                    // A reply that keeps failing must not hold back every later one.
+                    if failures >= 5
+                        && let Ok(Some(anchor)) = store.observe_next()
+                        && store.skip_observation(&anchor).is_ok()
+                    {
+                        failures = 0;
+                    }
+                    thread::sleep(Duration::from_secs(5));
+                }
             }
         }
     });
@@ -326,7 +338,10 @@ impl Semantic {
         };
         load()?;
         let mut rebuilt = Instant::now() - Duration::from_secs(3600);
-        loop {
+        // One pass of the loop. An error, such as a busy database, is retried:
+        // ending the thread would keep the model loaded and leave new records
+        // without vectors.
+        let mut pass = || -> Result<()> {
             // Reload from storage now and then so forgotten records leave the index.
             if rebuilt.elapsed() > Duration::from_secs(600) {
                 let mut index = Index::default();
@@ -350,7 +365,7 @@ impl Semantic {
                 } else {
                     thread::sleep(Duration::from_millis(100));
                 }
-                continue;
+                return Ok(());
             }
             let idle_now = || {
                 let quiet = now_ms().saturating_sub(self.last_query.load(Ordering::Acquire));
@@ -359,12 +374,12 @@ impl Semantic {
             if idle_now() {
                 *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 release_memory();
-                continue;
+                return Ok(());
             }
             let batch = store.unembedded(&spec.vector_key(), 16)?;
             if batch.is_empty() {
                 thread::sleep(Duration::from_millis(500));
-                continue;
+                return Ok(());
             }
             // One record per lock, and queries go first: a waiting query is
             // delayed by at most one record, never by a whole batch.
@@ -390,6 +405,13 @@ impl Semantic {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(id, workspace, project, vector);
                 self.revision.fetch_add(1, Ordering::Release);
+            }
+            Ok(())
+        };
+        loop {
+            if let Err(error) = pass() {
+                eprintln!("Mem in Black embeddings: {error:#}");
+                thread::sleep(Duration::from_secs(5));
             }
         }
     }
