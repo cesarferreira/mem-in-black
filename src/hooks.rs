@@ -672,32 +672,18 @@ pub fn clean(text: &str, limit: usize) -> String {
         .lines()
         .filter_map(|line| {
             let lower = line.to_ascii_lowercase();
-            if lower.contains("-----begin ") && lower.contains("private key-----") {
-                in_private_key = true;
+            if let Some(begin) = lower.find("-----begin ")
+                && lower[begin..].contains("private key")
+            {
+                // A key held on one line, as in a JSON file, ends where it began.
+                in_private_key = !lower[begin + 11..].contains("-----end ");
                 return Some("[private key removed]");
             }
             if in_private_key {
-                if lower.contains("-----end ") && lower.contains("private key-----") {
-                    in_private_key = false;
-                }
+                in_private_key = !lower.contains("-----end ");
                 return None;
             }
-            if [
-                "authorization:",
-                "bearer ",
-                "api_key",
-                "api-key",
-                "password=",
-                "secret_access_key",
-                "-----begin ",
-                "github_pat_",
-                "ghp_",
-                "sk-proj-",
-                "sk-ant-",
-            ]
-            .iter()
-            .any(|marker| lower.contains(marker))
-            {
+            if credential_like(line, &lower) {
                 Some("[credential-like line removed]")
             } else {
                 Some(line)
@@ -706,6 +692,87 @@ pub fn clean(text: &str, limit: usize) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     cut(output.trim(), limit).to_owned()
+}
+
+/// Whether a line holds something shaped like a credential. `lower` is the
+/// line in ASCII lower case. A token is matched by its own form and a key
+/// name only with a value assigned, so `max_tokens = 4096`, `disk-usage` and
+/// `tokenizer.json` are kept.
+fn credential_like(line: &str, lower: &str) -> bool {
+    const MARKERS: [&str; 11] = [
+        "authorization:",
+        "bearer ",
+        "api_key",
+        "api-key",
+        "password=",
+        "secret_access_key",
+        "-----begin ",
+        "github_pat_",
+        "ghp_",
+        "sk-proj-",
+        "sk-ant-",
+    ];
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    let token = |word: &str| {
+        let long = |prefix: &str, least: usize| {
+            word.strip_prefix(prefix)
+                .is_some_and(|rest| rest.len() >= least)
+        };
+        long("sk-", 20)
+            || ["gho_", "ghs_", "ghu_", "glpat-", "xoxb-", "xoxp-"]
+                .iter()
+                .any(|prefix| long(prefix, 10))
+            || word.strip_prefix("AKIA").is_some_and(|rest| {
+                rest.len() == 16
+                    && rest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            })
+    };
+    if line
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(token)
+    {
+        return true;
+    }
+    // A password inside a URL: `scheme://user:password@host`.
+    if lower.match_indices("://").any(|(at, _)| {
+        lower[at + 3..]
+            .split(|c: char| c == '/' || c.is_whitespace())
+            .next()
+            .and_then(|authority| authority.split_once('@'))
+            .and_then(|(user, _)| user.split_once(':'))
+            .is_some_and(|(_, password)| !password.is_empty())
+    }) {
+        return true;
+    }
+    ["apikey", "password", "passwd", "secret", "token"]
+        .iter()
+        .any(|name| {
+            lower.match_indices(name).any(|(at, _)| {
+                let rest = line[at + name.len()..]
+                    .trim_start_matches(['"', '\''])
+                    .trim_start();
+                let Some(value) = rest.strip_prefix(['=', ':']) else {
+                    return false;
+                };
+                let value = value.trim_start();
+                if let Some(quoted) = value.strip_prefix(['"', '\'']) {
+                    return !quoted.is_empty() && !quoted.starts_with(['"', '\'']);
+                }
+                let run = value
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || "_-./+=".contains(c)))
+                    .next()
+                    .unwrap_or_default();
+                // A bare value counts when it is long and mixes digits with
+                // other characters, unlike a type, a call or a number.
+                run.len() >= 8
+                    && run.bytes().any(|byte| byte.is_ascii_digit())
+                    && !run.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
 }
 
 pub fn phrases(query: &str, adaptive: bool) -> Vec<String> {
@@ -1508,6 +1575,47 @@ fn summary_excerpt(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_are_removed_and_ordinary_lines_are_kept() {
+        let removed = [
+            "apiKey: \"sk-abcdefghijklmnopqrstuvwx\"",
+            "\"password\": \"hunter2\"",
+            "GITHUB_TOKEN=gho_abcdefghij1234567890",
+            "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
+            "slack xoxb-1234567890-abcdefghij",
+            "glpat-abcdefghij1234567890",
+            "DATABASE_URL=postgres://user:hunter2@db.example/app",
+            "client_secret: a8f3c2d91b7e4f60",
+        ];
+        for line in removed {
+            assert_eq!(clean(line, 500), "[credential-like line removed]", "{line}");
+        }
+        let kept = [
+            "max_tokens = 4096",
+            "disk-usage and task-runner-with-a-very-long-name",
+            "loaded tokenizer.json",
+            "token: Option<String>,",
+            "let token = self.next_token();",
+            "the password is wrong and the secret stays",
+            "cloning https://github.com/a/b and git@github.com:a/b.git",
+            "listening on http://localhost:8080/@scope",
+        ];
+        for line in kept {
+            assert_eq!(clean(line, 500), line);
+        }
+    }
+
+    #[test]
+    fn every_private_key_form_is_removed_and_later_output_is_kept() {
+        let pgp = "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGcedarpeak\n-----END PGP PRIVATE KEY BLOCK-----\nafter";
+        assert_eq!(clean(pgp, 500), "before\n[private key removed]\nafter");
+        let json = "{\n\"private_key\": \"-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----\\n\",\n\"client_email\": \"a@b.c\"\n}";
+        assert_eq!(
+            clean(json, 500),
+            "{\n[private key removed]\n\"client_email\": \"a@b.c\"\n}"
+        );
+    }
 
     #[test]
     fn paths_through_a_symlinked_checkout_resolve_to_the_canonical_root() {
