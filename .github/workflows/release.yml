@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -60,6 +60,9 @@ jobs:
     needs: build
     if: needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-26.04
+    # Only this job publishes; the build job runs dependency build scripts.
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v7
