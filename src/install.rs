@@ -172,6 +172,14 @@ fn codex_mcp_file(path: PathBuf, exe: &str, data: Option<&str>) -> Result<(PathB
     if let Some(existing) = doc.get("mcp_servers") {
         ensure!(existing.is_table_like(), "mcp_servers must be a TOML table");
     }
+    ensure!(
+        doc.get("mcp_servers")
+            .and_then(|servers| servers.get(NAME))
+            .and_then(|server| server.get("url"))
+            .is_none(),
+        "Mem in Black MCP entry already points to a URL in {}",
+        path.display()
+    );
     doc["mcp_servers"][NAME]["command"] = value(exe);
     let mut args = Array::new();
     for part in mcp_args(data) {
