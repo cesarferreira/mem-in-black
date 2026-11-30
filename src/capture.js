@@ -52,8 +52,8 @@ function contentText(value) {
 }
 
 function boundedText(value) {
-  // A cut between the halves of a surrogate pair would make JSON the hook cannot parse.
-  return typeof value === "string" ? value.slice(0, maxCaptureChars).replace(/[\uD800-\uDBFF]$/, "") : undefined;
+  // A lone surrogate, from the cut or already in the text, would make JSON the hook cannot parse.
+  return typeof value === "string" ? value.slice(0, maxCaptureChars).toWellFormed() : undefined;
 }
 
 function withoutFileContents(prompt) {
