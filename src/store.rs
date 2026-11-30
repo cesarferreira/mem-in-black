@@ -1448,6 +1448,17 @@ impl Store {
     ) -> Result<Option<String>> {
         let _guard = self.write_guard()?;
         let transaction = self.db.unchecked_transaction()?;
+        // Parallel tool calls each read the count before any of them added to it.
+        if trigger == "action" {
+            let used: i64 = transaction.query_row(
+                "SELECT coalesce((SELECT value FROM memory_meta WHERE key = ?1), 0)",
+                [action_counter(source, session)],
+                |row| row.get(0),
+            )?;
+            if used >= crate::hooks::ACTION_LIMIT {
+                return Ok(None);
+            }
+        }
         let mut fresh = Vec::new();
         {
             let mut delivered = transaction.prepare_cached(

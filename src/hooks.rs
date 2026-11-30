@@ -814,7 +814,7 @@ fn action_recall_enabled() -> bool {
 }
 
 /// Action recalls one session may receive.
-const ACTION_LIMIT: i64 = 5;
+pub const ACTION_LIMIT: i64 = 5;
 
 /// Recall when the agent is about to edit a file or run a check that has
 /// history. An edit recalls up to two summaries from other sessions that
@@ -974,8 +974,9 @@ fn action_recall(
     }
     let workspace = Workspace::read(&event.cwd);
     let shown: Vec<&Record> = kept.iter().collect();
+    let states = checkout_states(&workspace, &shown);
     store.record_delivery(source, session, "action", &shown, &[], |records| {
-        render(&workspace, records, &statuses)
+        render(&workspace, records, &statuses, &states)
     })
 }
 
@@ -1147,8 +1148,9 @@ fn recall(
     let shown: Vec<_> = evidence.iter().collect();
     let statuses =
         store.summary_statuses(&shown.iter().map(|record| record.id).collect::<Vec<_>>())?;
+    let states = checkout_states(workspace, &shown);
     store.record_delivery(source, session, "prompt", &shown, &matched, |records| {
-        render(workspace, records, &statuses)
+        render(workspace, records, &statuses, &states)
     })
 }
 
@@ -1433,15 +1435,45 @@ fn record_context(
 ) -> Result<Option<String>> {
     let statuses =
         store.summary_statuses(&records.iter().map(|record| record.id).collect::<Vec<_>>())?;
+    let states = checkout_states(workspace, records);
     store.record_delivery(source, session, "handoff", records, &[], |records| {
-        render(workspace, records, &statuses)
+        render(workspace, records, &statuses, &states)
     })
+}
+
+/// How each record relates to the checkout, by record id. This can run
+/// `git diff`, so callers compute it before `record_delivery` takes the write
+/// lock that every other hook waits on.
+fn checkout_states(
+    workspace: &Workspace,
+    records: &[&Record],
+) -> std::collections::HashMap<i64, String> {
+    records
+        .iter()
+        .map(|record| {
+            // A project fact holds for every worktree and branch of the project.
+            let state = match (
+                record.workspace == workspace.root,
+                record.head.as_ref(),
+                workspace.head.as_ref(),
+            ) {
+                _ if crate::consolidate::is_fact(record) => String::new(),
+                (false, _, _) => " • different worktree".to_owned(),
+                (true, Some(old), Some(current)) if old != current => {
+                    revision_state(&workspace.root, old, record)
+                }
+                _ => String::new(),
+            };
+            (record.id, state)
+        })
+        .collect()
 }
 
 fn render(
     workspace: &Workspace,
     records: &[&Record],
     statuses: &std::collections::HashMap<i64, (String, Option<i64>)>,
+    states: &std::collections::HashMap<i64, String>,
 ) -> Option<String> {
     if records.is_empty() {
         return None;
@@ -1451,19 +1483,7 @@ fn render(
         workspace.root
     );
     for record in records {
-        // A project fact holds for every worktree and branch of the project.
-        let state = match (
-            record.workspace == workspace.root,
-            record.head.as_ref(),
-            workspace.head.as_ref(),
-        ) {
-            _ if crate::consolidate::is_fact(record) => String::new(),
-            (false, _, _) => " • different worktree".to_owned(),
-            (true, Some(old), Some(current)) if old != current => {
-                revision_state(&workspace.root, old, record)
-            }
-            _ => String::new(),
-        };
+        let state = states.get(&record.id).map_or("", String::as_str);
         let note = statuses
             .get(&record.id)
             .map_or_else(String::new, |(status, by)| match (status.as_str(), by) {
