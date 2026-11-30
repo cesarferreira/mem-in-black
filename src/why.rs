@@ -176,6 +176,8 @@ pub fn lookup(
 fn blame(root: &str, path: &str, line: u32) -> Result<Option<String>> {
     let output = Command::new("git")
         .current_dir(root)
+        // The "no such path" test below reads git's message, so it stays untranslated.
+        .env("LC_ALL", "C")
         .args([
             "blame",
             "--porcelain",
