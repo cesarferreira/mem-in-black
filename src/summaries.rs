@@ -127,8 +127,8 @@ fn validate(settings: &Settings) -> Result<()> {
         "the summary model is empty"
     );
     ensure!(
-        settings.timeout_secs > 0,
-        "the summary timeout must be at least 1 second"
+        (1..=3600).contains(&settings.timeout_secs),
+        "the summary timeout must be between 1 and 3600 seconds"
     );
     if settings.provider == Provider::Openai {
         let endpoint = settings
