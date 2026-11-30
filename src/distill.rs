@@ -776,7 +776,12 @@ fn status(output: &str) -> &'static str {
     let lower = output.to_lowercase();
     let failed = lower.lines().any(|line| {
         let line = line.trim();
-        (line.contains("failed") && !line.contains(" 0 failed") && !line.contains("failed: 0"))
+        // `failed` as a word of its own: a test named `a_failed_call_retries` can pass.
+        (line
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == "failed")
+            && !line.contains(" 0 failed")
+            && !line.contains("failed: 0"))
             || line.starts_with("error")
             || line.contains("panicked at")
             || line.contains("traceback (most recent")
@@ -946,6 +951,14 @@ mod tests {
         let facts = distill("/r", "make it pass", &tools, "");
         assert_eq!(facts.checks, [("cargo test".to_owned(), "passed")]);
         assert_eq!(facts.kind, "Investigation");
+    }
+    #[test]
+    fn a_passing_test_named_after_a_failure_is_not_a_failed_check() {
+        let tools = [
+            "Bash command: cargo test\nResult:\ntest a_failed_or_slow_model_falls_back ... ok\ntest result: ok. 1 passed; 0 failed",
+        ];
+        let facts = distill("/r", "run the tests", &tools, "");
+        assert_eq!(facts.checks, [("cargo test".to_owned(), "passed")]);
     }
 
     #[test]
