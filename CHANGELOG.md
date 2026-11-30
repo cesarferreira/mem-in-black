@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.2] - 2026-11-30
+
+### 🐛 Bug Fixes
+
+- Repair Pi startup extension parsing
+- Forget removes a turn's summary and keeps it gone ([#14](https://github.com/cesarferreira/mem-in-black/issues/14))
+- Redact PGP keys, one-line keys and common token forms ([#15](https://github.com/cesarferreira/mem-in-black/issues/15))
+- A passing test whose name contains "failed" is not a failed check ([#16](https://github.com/cesarferreira/mem-in-black/issues/16))
+- A turn with over 60 records keeps its request in the summary ([#17](https://github.com/cesarferreira/mem-in-black/issues/17))
+- Empty path variables and git before 2.31 no longer misplace data ([#18](https://github.com/cesarferreira/mem-in-black/issues/18))
+- The worker's summary and embedding threads survive errors ([#19](https://github.com/cesarferreira/mem-in-black/issues/19))
+- Conventions that differ only in case no longer stall consolidation ([#20](https://github.com/cesarferreira/mem-in-black/issues/20))
+- Recall runs git before taking the write lock and holds its session cap ([#21](https://github.com/cesarferreira/mem-in-black/issues/21))
+- A capture cut through an emoji no longer drops the event ([#22](https://github.com/cesarferreira/mem-in-black/issues/22))
+- An interrupted model download no longer leaves partial files behind ([#24](https://github.com/cesarferreira/mem-in-black/issues/24))
+- Install refuses a Codex MCP entry that already points to a URL ([#25](https://github.com/cesarferreira/mem-in-black/issues/25))
+- Mib why reads git's untranslated message for an uncommitted file ([#29](https://github.com/cesarferreira/mem-in-black/issues/29))
+- Stats show 1M and 1B instead of 1000k and 1000M ([#30](https://github.com/cesarferreira/mem-in-black/issues/30))
+- Install keeps the key order of the JSON configs it edits ([#31](https://github.com/cesarferreira/mem-in-black/issues/31))
+
+### ⚡ Performance
+
+- Index the per-prompt project count and stop rescanning for unembedded records ([#23](https://github.com/cesarferreira/mem-in-black/issues/23))
+- Forget finds summaries and deliveries by index instead of scanning ([#33](https://github.com/cesarferreira/mem-in-black/issues/33))
+
+### ⚙️ Miscellaneous Tasks
+
+- Give only the release job a write token and match make ci to CI ([#26](https://github.com/cesarferreira/mem-in-black/issues/26))
+- Drop fs2, trim tokio features and share the env switch check ([#27](https://github.com/cesarferreira/mem-in-black/issues/27))
+- Build Linux release binaries on Ubuntu 22.04 for an older glibc ([#32](https://github.com/cesarferreira/mem-in-black/issues/32))
 ## [0.3.1] - 2026-11-24
 
 ### 🐛 Bug Fixes
