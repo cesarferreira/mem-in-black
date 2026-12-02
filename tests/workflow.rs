@@ -1537,6 +1537,8 @@ fn reinstall_updates_its_own_hook_when_data_dir_changes() {
         .unwrap()
         .remove("statusMessage");
     config["hooks"]["PreToolUse"][0]["hooks"][0]["statusMessage"] = json!("Custom recall label");
+    config["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"] = json!(2);
+    config["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = json!(30);
     std::fs::write(&hooks_path, config.to_string()).unwrap();
     let updated_data = workspace.temp.path().join("new location");
     workspace.run(
@@ -1560,6 +1562,8 @@ fn reinstall_updates_its_own_hook_when_data_dir_changes() {
         config["hooks"]["PreToolUse"][0]["hooks"][0]["statusMessage"],
         "Custom recall label"
     );
+    assert_eq!(groups[0]["hooks"][0]["timeout"], 5);
+    assert_eq!(config["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 30);
     assert!(
         groups[0]["hooks"][0]["command"]
             .as_str()

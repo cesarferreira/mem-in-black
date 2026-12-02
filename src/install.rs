@@ -17,6 +17,9 @@ use toml_edit::{Array, DocumentMut, value};
 
 /// Suffix that marks hook commands the installer manages.
 const HOOK_MARKER: &str = " # mem-in-black-managed";
+/// Seconds the host waits for a hook. Recall alone may spend 0.9s on semantic
+/// search and 0.9s waiting on the worker's write lock, so 2s was too tight.
+const HOOK_TIMEOUT: u64 = 5;
 /// The first line of every file the installer writes.
 const FILE_MARKER: &str = "// Installed by Mem in Black\n";
 
@@ -510,6 +513,10 @@ fn hooks_file(
                 }
                 found = true;
                 hook["command"] = json!(command);
+                // Raise an old or missing timeout; keep a larger one the user set.
+                if hook["timeout"].as_u64().is_none_or(|t| t < HOOK_TIMEOUT) {
+                    hook["timeout"] = json!(HOOK_TIMEOUT);
+                }
                 if let Some(message) = &status_message
                     && hook["statusMessage"]
                         .as_str()
@@ -525,7 +532,7 @@ fn hooks_file(
         }
         groups.retain(|group| !group.is_null());
         if !found {
-            let mut hook = json!({"type":"command","command":command,"timeout":2});
+            let mut hook = json!({"type":"command","command":command,"timeout":HOOK_TIMEOUT});
             if let Some(message) = status_message {
                 hook["statusMessage"] = json!(message);
             }

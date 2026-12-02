@@ -347,7 +347,9 @@ pub fn run(data: &Storage) -> Result<()> {
 /// The embedding model and vector index the worker keeps in memory.
 #[derive(Default)]
 pub struct Semantic {
-    embedder: Mutex<Option<Embedder>>,
+    /// Held only to take or swap the model, never while it runs, so a query
+    /// runs beside a document embedding instead of waiting for it.
+    embedder: Mutex<Option<Arc<Embedder>>>,
     index: RwLock<Index>,
     ready: AtomicBool,
     revision: AtomicU64,
@@ -383,12 +385,16 @@ fn release_memory() {
 }
 
 impl Semantic {
+    fn embedder(&self) -> std::sync::MutexGuard<'_, Option<Arc<Embedder>>> {
+        self.embedder.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn run(&self, data: &Storage, spec: &'static embed::Spec) -> Result<()> {
         let store = Store::open(data)?;
         let idle = idle_limit();
         let load = || -> Result<()> {
             let embedder = Embedder::load(&data.directory, spec)?;
-            *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = Some(embedder);
+            *self.embedder() = Some(Arc::new(embedder));
             self.revision.fetch_add(1, Ordering::Release);
             self.last_query.store(now_ms(), Ordering::Release);
             // Requests that arrived during the load are served now.
@@ -416,11 +422,7 @@ impl Semantic {
                 self.revision.fetch_add(1, Ordering::Release);
                 rebuilt = Instant::now();
             }
-            let loaded = self
-                .embedder
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some();
+            let loaded = self.embedder().is_some();
             if !loaded {
                 // New records wait until a query brings the model back.
                 if self.wanted.swap(false, Ordering::AcqRel) {
@@ -435,7 +437,7 @@ impl Semantic {
                 Duration::from_millis(quiet) >= idle
             };
             if idle_now() {
-                *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.embedder() = None;
                 release_memory();
                 return Ok(());
             }
@@ -453,15 +455,12 @@ impl Semantic {
                 while self.waiting_queries.load(Ordering::Acquire) > 0 {
                     thread::sleep(Duration::from_millis(5));
                 }
-                let embedded = {
-                    let guard = self.embedder.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(embedder) = guard.as_ref() else {
-                        break;
-                    };
-                    embedder
-                        .embed_documents(&[crate::hooks::cut(&body, 4000)])
-                        .map(|vectors| vectors.into_iter().next())
+                let Some(embedder) = self.embedder().clone() else {
+                    break;
                 };
+                let embedded = embedder
+                    .embed_documents(&[crate::hooks::cut(&body, 4000)])
+                    .map(|vectors| vectors.into_iter().next());
                 // The cursor moves past a record the model cannot embed, so it
                 // does not hold back every later one; the next index rebuild
                 // tries it again. A failed write leaves the cursor for a retry.
@@ -507,17 +506,17 @@ impl Semantic {
             return Ok(None);
         }
         self.last_query.store(now_ms(), Ordering::Release);
-        self.waiting_queries.fetch_add(1, Ordering::AcqRel);
-        let vector = {
-            let guard = self.embedder.lock().unwrap_or_else(|e| e.into_inner());
-            self.waiting_queries.fetch_sub(1, Ordering::AcqRel);
-            let Some(embedder) = guard.as_ref() else {
-                // Answer now with keywords only; the model loads for the next query.
-                self.wanted.store(true, Ordering::Release);
-                return Ok(None);
-            };
-            embedder.embed_query(query)?
+        let Some(embedder) = self.embedder().clone() else {
+            // Answer now with keywords only; the model loads for the next query.
+            self.wanted.store(true, Ordering::Release);
+            return Ok(None);
         };
+        // The indexer starts no new document while a query runs, so the query
+        // shares the CPU with at most the one document already in progress.
+        self.waiting_queries.fetch_add(1, Ordering::AcqRel);
+        let vector = embedder.embed_query(query);
+        self.waiting_queries.fetch_sub(1, Ordering::AcqRel);
+        let vector = vector?;
         let allowed = memories_only.then(|| store.memory_ids()).transpose()?;
         Ok(Some(
             self.index
