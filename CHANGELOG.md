@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.1] - 2026-12-02
+
+### ⚡ Performance
+
+- Recall no longer waits for the worker to finish embedding a document ([#35](https://github.com/cesarferreira/mem-in-black/issues/35))
 ## [0.4.0] - 2026-11-30
 
 ### 🚀 Features
