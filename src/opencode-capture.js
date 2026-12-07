@@ -62,7 +62,7 @@ async function setupOpenCode(ctx) {
     const brief = await state?.briefs.get(id);
     state?.tools.delete(id);
     state?.briefs.delete(id);
-    await captureTool(turn, id, event.tool, event.input,
+    captureToolInBackground(turn, id, event.tool, event.input,
       event.result?.content ?? event.error?.message, event.status === "error", event.result?.metadata);
     const content = brief ? withToolRecall(event.result?.content, brief) : undefined;
     if (content !== undefined) event.result = { ...event.result, content };
