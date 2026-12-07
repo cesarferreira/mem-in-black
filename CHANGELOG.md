@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.2] - 2026-12-07
+
+### ⚡ Performance
+
+- Tool results no longer wait for mib to record the tool ([#36](https://github.com/cesarferreira/mem-in-black/issues/36))
 ## [0.4.1] - 2026-12-02
 
 ### ⚡ Performance
