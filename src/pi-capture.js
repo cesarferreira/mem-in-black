@@ -84,7 +84,7 @@ export default function (pi) {
     const brief = await state?.briefs.get(event.toolCallId);
     state?.tools.delete(event.toolCallId);
     state?.briefs.delete(event.toolCallId);
-    await captureTool(turn, event.toolCallId, event.toolName, event.input, event.content, event.isError, event.details);
+    captureToolInBackground(turn, event.toolCallId, event.toolName, event.input, event.content, event.isError, event.details);
     if (brief && Array.isArray(event.content)) {
       return { content: withToolRecall(event.content, brief) };
     }

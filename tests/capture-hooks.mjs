@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -66,6 +66,31 @@ async function memory(command, source, tools = ["tool"]) {
   assert.doesNotMatch(stdout, /fixture file contents/);
   return recorded;
 }
+
+test("pi tool results do not wait for a slow capture, and Stop still follows the tool", async (test) => {
+  const { home, command } = await fixture(test, "pi", ".pi/agent/extensions/mem-in-black-capture.js");
+  const slow = join(home, "slow-mib");
+  await writeFile(slow, `#!/bin/sh\ninput=$(cat)\ncase "$input" in *PostToolUse*) sleep 1.5 ;; esac\nprintf '%s' "$input" | exec "${binary}" "$@"\n`);
+  await chmod(slow, 0o755);
+  const source = (await readFile(join(home, ".pi/agent/extensions/mem-in-black-capture.js"), "utf8"))
+    .replaceAll(JSON.stringify(binary), JSON.stringify(slow));
+  assert.notEqual(source.indexOf(slow), -1, "fixture must route captures through the slow wrapper");
+  const { default: plugin } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  const handlers = new Map();
+  plugin({ on: (name, handler) => handlers.set(name, handler) });
+  const context = { cwd: home, sessionManager: { getSessionId: () => "slow" } };
+  const emit = (name, event = {}) => handlers.get(name)(event, context);
+
+  await emit("message_start", { message: { role: "user", content: content("Fix the retry counter regression") } });
+  const event = { toolCallId: "tests", toolName: "bash", input: { command: "cargo test" } };
+  await emit("tool_call", event);
+  const started = Date.now();
+  await emit("tool_result", { ...event, content: content("test result: ok"), isError: false });
+  assert.ok(Date.now() - started < 1000, `tool_result waited ${Date.now() - started}ms`);
+  await emit("message_end", { message: { role: "assistant", content: content("I completed the retry fix.") } });
+  await emit("agent_end");
+  await memory(command, "pi");
+});
 
 for (const [host, path] of [
   ["pi", ".pi/agent/extensions/mem-in-black-capture.js"],

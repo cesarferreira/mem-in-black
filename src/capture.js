@@ -88,7 +88,14 @@ function recallPart(brief) {
   return { type: "text", text: `\n\nHistorical context from Mem in Black\n${brief}` };
 }
 
+// Tool results reach the model without waiting on mib; the turn's Stop waits for these so mib still sees tools first.
+function captureToolInBackground(turn, ...args) {
+  const capture = captureTool(turn, ...args).catch(captureError);
+  if (turn) (turn.captures ??= []).push(capture);
+}
+
 async function finishMemoryTurn(turn) {
+  await Promise.all(turn?.captures ?? []);
   if (turn && !turn.private && turn.reply.trim()) {
     await sendMemory(turn, "Stop", { last_assistant_message: boundedText(turn.reply) });
   }
