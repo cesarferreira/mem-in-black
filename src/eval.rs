@@ -248,3 +248,168 @@ pub fn calibrate(
     };
     Ok(json!({"correct_top1": percentiles(hits), "unrelated_top1": percentiles(noise)}))
 }
+
+/// Prompt recall replayed over a copy of a Mem in Black store.
+///
+/// Each sampled prompt runs through the real recall with the store cut back to
+/// the records that existed before it, so no later record can be recalled or
+/// shape term rarity. Deliveries are cleared before every prompt, so earlier
+/// verdicts and repeats within a session do not hide a record.
+///
+/// A delivered record counts as used by the same rule the worker applies to
+/// recalled summaries: a file it names appears in a later tool call of the
+/// prompt's session within its next 60 records. A summary names its `Files:`;
+/// any record names the paths with an extension it mentions outside temporary
+/// directories. A record that names no file cannot be judged. Semantic matches
+/// are not replayed.
+pub fn replay(database: &Path, data: &Path, sample: usize) -> Result<Value> {
+    std::fs::create_dir_all(data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let original = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {}", database.display()))?;
+    let storage = Storage::resolve(Some(data.to_owned()))?;
+    original.execute(
+        "VACUUM INTO ?1",
+        [storage.database.to_string_lossy().as_ref()],
+    )?;
+    let store = Store::open(&storage)?;
+    let copy = Connection::open(&storage.database)?;
+    copy.execute("DELETE FROM deliveries", [])?;
+
+    let mut statement = original.prepare(
+        "SELECT p.id, p.source, p.session, p.body, p.workspace, p.project FROM events p
+         WHERE p.kind = 'prompt' AND p.superseded_by IS NULL
+           AND EXISTS (SELECT 1 FROM events l WHERE l.source = p.source
+                         AND l.session = p.session AND l.id > p.id AND l.kind = 'tool')
+         ORDER BY p.id DESC",
+    )?;
+    let prompts: Vec<(i64, String, String, String, String, String)> = statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let step = (prompts.len() / sample.max(1)).max(1);
+    let mut later = original.prepare(
+        "SELECT body FROM events WHERE source = ?1 AND session = ?2 AND id > ?3
+           AND kind IN ('tool', 'assistant') ORDER BY id LIMIT 60",
+    )?;
+
+    let (mut replayed, mut recalled, mut helped) = (0, 0, 0);
+    let mut kinds: std::collections::BTreeMap<String, [usize; 3]> = Default::default();
+    let started = Instant::now();
+    // Newest first, so cutting the copy back only ever deletes.
+    for (id, source, session, prompt, root, project) in
+        prompts.into_iter().step_by(step).take(sample)
+    {
+        copy.execute("DELETE FROM events WHERE id >= ?1", [id])?;
+        let workspace = crate::workspace::Workspace {
+            root,
+            project,
+            head: None,
+            git_ref: None,
+        };
+        replayed += 1;
+        crate::hooks::recall(&store, &workspace, &source, &session, &prompt, None)?;
+        let delivered: Vec<(String, String)> = copy
+            .prepare(
+                "SELECT e.kind, e.body FROM deliveries d JOIN events e ON e.id = d.event_id
+                 WHERE d.source = ?1 AND d.session = ?2 AND d.shown AND d.\"trigger\" = 'prompt'",
+            )?
+            .query_map([&source, &session], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        copy.execute("DELETE FROM deliveries", [])?;
+        if delivered.is_empty() {
+            continue;
+        }
+        recalled += 1;
+        let tools: Vec<String> = later
+            .query_map(rusqlite::params![source, session, id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut any_used = false;
+        for (kind, body) in delivered {
+            let files = named_files(&kind, &body);
+            let used = tools
+                .iter()
+                .any(|text| files.iter().any(|file| text.contains(file.as_str())));
+            any_used |= used;
+            let counts = kinds.entry(kind).or_default();
+            counts[0] += 1;
+            counts[1] += usize::from(!files.is_empty());
+            counts[2] += usize::from(used);
+        }
+        helped += usize::from(any_used);
+    }
+    let round = |value: f64| (value * 1000.0).round() / 1000.0;
+    let share = |part: usize, whole: usize| round(part as f64 / whole.max(1) as f64);
+    let mut by_kind = serde_json::Map::new();
+    let (mut delivered, mut judged, mut used) = (0, 0, 0);
+    for (kind, [count, judgeable, hits]) in &kinds {
+        delivered += count;
+        judged += judgeable;
+        used += hits;
+        by_kind.insert(
+            kind.clone(),
+            json!({
+                "delivered": count,
+                "judged": judgeable,
+                "used": hits,
+                "precision": share(*hits, *judgeable),
+            }),
+        );
+    }
+    Ok(json!({
+        "prompts": replayed,
+        "recall_rate": share(recalled, replayed),
+        "deliveries": delivered,
+        "deliveries_per_recall": round(delivered as f64 / recalled.max(1) as f64),
+        "judged": judged,
+        "used": used,
+        "precision": share(used, judged),
+        "prompts_with_a_used_record": share(helped, replayed),
+        "avg_ms": round(started.elapsed().as_secs_f64() * 1000.0 / replayed.max(1) as f64),
+        "by_kind": by_kind,
+    }))
+}
+
+/// Files a record names: a summary's `Files:` and any path with an extension
+/// outside temporary directories.
+fn named_files(kind: &str, body: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    if kind == "summary" {
+        files.extend(
+            crate::distill::summary_fact(body, "Files: ")
+                .into_iter()
+                .flat_map(|files| files.split(", "))
+                .filter(|file| file.len() > 2)
+                .map(str::to_owned),
+        );
+    }
+    let body = body.split("\nEvidence ").next().unwrap_or(body);
+    for token in body.split(|c: char| c.is_whitespace() || "'\"`()[]{}<>,;:=|".contains(c)) {
+        let token = token.trim_end_matches('.');
+        let Some((path, extension)) = token.rsplit_once('.') else {
+            continue;
+        };
+        if path.contains('/')
+            && (1..=5).contains(&extension.len())
+            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && !token.starts_with("/tmp/")
+            && !token.contains("://")
+            && !files.iter().any(|file| file == token)
+        {
+            files.push(token.to_owned());
+        }
+    }
+    files
+}

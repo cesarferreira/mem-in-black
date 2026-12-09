@@ -977,7 +977,7 @@ fn action_recall(
     })
 }
 
-fn recall(
+pub(crate) fn recall(
     store: &Store,
     workspace: &Workspace,
     source: &str,

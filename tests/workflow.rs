@@ -5270,3 +5270,57 @@ fn an_image_placeholder_in_the_prompt_does_not_recall_records_about_images() {
     ));
     assert!(recalled.is_empty(), "{recalled}");
 }
+
+#[test]
+fn eval_replay_judges_recalled_records_and_never_sees_later_ones() {
+    let workspace = Workspace::new();
+    let bash = |session: &str, id: &str, command: &str, output: &str| {
+        workspace.hook(
+            "claude",
+            session,
+            "PostToolUse",
+            json!({"tool_name":"Bash","tool_use_id":id,"tool_input":{"command":command},"tool_response":output}),
+        );
+    };
+    bash(
+        "old",
+        "t1",
+        "cat src/importer.rs",
+        "importer rejects sdk_session_id column",
+    );
+    workspace.hook(
+        "claude",
+        "new",
+        "UserPromptSubmit",
+        json!({"prompt":"the importer rejects the sdk_session_id column again"}),
+    );
+    bash("new", "t2", "sed -n 1,40p src/importer.rs", "fn import()");
+    // Written after the prompt, so the replay must not recall it.
+    bash(
+        "later",
+        "t3",
+        "cat src/other.rs",
+        "importer rejects sdk_session_id column",
+    );
+
+    let report: Value = serde_json::from_str(
+        &workspace.run(
+            &[
+                "eval",
+                "--replay",
+                workspace
+                    .temp
+                    .path()
+                    .join("data/memory.sqlite3")
+                    .to_str()
+                    .unwrap(),
+            ],
+            None,
+        ),
+    )
+    .unwrap();
+    assert_eq!(report["prompts"], 1, "{report}");
+    assert_eq!(report["deliveries"], 1, "{report}");
+    assert_eq!(report["by_kind"]["tool"]["used"], 1, "{report}");
+    assert_eq!(report["precision"], 1.0, "{report}");
+}

@@ -1,6 +1,10 @@
 # Task benchmark
 
-`mib eval` asks whether search ranks a known record first. This benchmark asks
+`mib eval` asks whether search ranks a known record first.
+`mib eval --replay <memory.sqlite3>` replays a Mem in Black store's real
+prompts through prompt recall, with the store cut back to each prompt, and
+reports how often a recalled record was used: a later tool call in that session
+named a file the record names. This benchmark asks
 what users care about: does an agent that has Mem in Black memory finish
 follow-up work more often, and with fewer tokens, than the same agent with an
 empty memory?
