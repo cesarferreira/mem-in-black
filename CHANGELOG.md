@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-09
+
+### 🚀 Features
+
+- Mib eval --replay measures prompt recall on a real store ([#39](https://github.com/cesarferreira/mem-in-black/issues/39))
+
+### 🐛 Bug Fixes
+
+- A pasted image no longer recalls unrelated records about images ([#37](https://github.com/cesarferreira/mem-in-black/issues/37))
+- Recall matches "remove" with "removed" and "removes" ([#38](https://github.com/cesarferreira/mem-in-black/issues/38))
 ## [0.4.2] - 2026-12-07
 
 ### ⚡ Performance
