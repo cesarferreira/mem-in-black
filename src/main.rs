@@ -79,6 +79,10 @@ enum Command {
     #[command(hide = true)]
     Eval {
         database: PathBuf,
+        /// Treat DATABASE as a Mem in Black store and replay its prompts
+        /// through prompt recall.
+        #[arg(long, conflicts_with = "models")]
+        replay: bool,
         #[arg(long, default_value_t = 300)]
         sample: usize,
         /// Comma-separated embedding models to compare, downloaded on first use.
@@ -252,10 +256,16 @@ fn main() -> Result<()> {
         Command::Export => Store::open(&data)?.export(io::stdout().lock())?,
         Command::Eval {
             database,
+            replay,
             sample,
             models,
         } => {
             let temp = tempfile::tempdir()?;
+            if replay {
+                let report = eval::replay(&database, &temp.path().join("data"), sample)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
             let (store, queries) = eval::prepare(&database, &temp.path().join("data"), sample)?;
             let mut report = eval::score(&store, &queries, &eval::lexical_methods())?;
             for name in models {
