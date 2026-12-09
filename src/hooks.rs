@@ -1049,6 +1049,8 @@ fn recall(
         );
         return record_context(store, workspace, source, session, &selected);
     }
+    // An "[Image #1]" placeholder would make "image" a recall term.
+    let prompt = &crate::distill::strip_attachments(prompt);
     let words = phrases(prompt, true);
     if words.len() < 2 {
         return Ok(None);
