@@ -311,7 +311,9 @@ fn check_segment(command: &str) -> Option<String> {
         .map(|part| cut(part, 80).to_owned())
 }
 
-fn strip_attachments(line: &str) -> String {
+/// Removes the "[Image #N]" placeholders a harness puts in a prompt for
+/// pasted images; the user did not type them.
+pub(crate) fn strip_attachments(line: &str) -> String {
     let mut text = line.to_owned();
     while let Some(start) = text.find("[Image #") {
         let Some(end) = text[start..].find(']') else {

@@ -5250,3 +5250,23 @@ fn a_replaced_fact_is_not_rebuilt_even_after_its_replacement_is_forgotten() {
         "forgetting the correction does not bring the rule's fact back"
     );
 }
+
+#[test]
+fn an_image_placeholder_in_the_prompt_does_not_recall_records_about_images() {
+    let workspace = Workspace::new();
+    workspace.hook(
+        "claude",
+        "old",
+        "PostToolUse",
+        json!({"tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":"sed -n 1,90p sync.py"},"tool_response":"def image_list(): return fetch_image_list()"}),
+    );
+    // Claude Code writes "[Image #1]" for a pasted screenshot. The user never
+    // typed "image", so it must not pull in records about images.
+    let recalled = context(&workspace.hook(
+        "claude",
+        "new",
+        "UserPromptSubmit",
+        json!({"prompt":"[Image #1] i like the todo list, why did you remove it?"}),
+    ));
+    assert!(recalled.is_empty(), "{recalled}");
+}
