@@ -5324,3 +5324,62 @@ fn eval_replay_judges_recalled_records_and_never_sees_later_ones() {
     assert_eq!(report["by_kind"]["tool"]["used"], 1, "{report}");
     assert_eq!(report["precision"], 1.0, "{report}");
 }
+
+#[test]
+fn hooks_spell_a_binary_run_from_home_with_home_so_settings_move_between_machines() {
+    let workspace = Workspace::new();
+    let home = workspace.temp.path().join("shared-home");
+    // ~/.cargo is a symlink, so the running binary resolves outside home.
+    let cargo = workspace.temp.path().join("elsewhere/cargo");
+    std::fs::create_dir_all(cargo.join("bin")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&cargo, home.join(".cargo")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_mib"), cargo.join("bin/mib")).unwrap();
+    let data = home.join("my $data");
+    let output = Command::new("mib")
+        .env("PATH", home.join(".cargo/bin"))
+        .args([
+            "install",
+            "--host",
+            "claude",
+            "--home",
+            home.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    let command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        command,
+        r#""$HOME/.cargo/bin/mib" --data-dir "$HOME/my \$data" hook claude # mem-in-black-managed"#
+    );
+
+    // A shell on another machine expands $HOME to that machine's home.
+    let other = workspace.temp.path().join("other-user");
+    let arguments = command.replace(" hook claude", "");
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!("printf '%s\\n' {arguments}"))
+        .env("HOME", &other)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "{}\n--data-dir\n{}\n",
+            other.join(".cargo/bin/mib").display(),
+            other.join("my $data").display()
+        )
+    );
+}

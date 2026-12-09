@@ -56,7 +56,7 @@ pub fn install(
     };
     let claude_config = config_dir("CLAUDE_CONFIG_DIR", ".claude");
     let codex_config = config_dir("CODEX_HOME", ".codex");
-    let exe = std::env::current_exe()?;
+    let exe = invoked_binary()?;
     let exe = exe.to_str().context("binary path is not UTF-8")?;
     let data = data
         .map(|path| path.to_str().context("data path is not UTF-8"))
@@ -88,7 +88,13 @@ pub fn install(
     for (host, dir) in homes {
         match host {
             Host::Claude => {
-                changes.push(hooks_file(dir.join("settings.json"), exe, data, host)?);
+                changes.push(hooks_file(
+                    dir.join("settings.json"),
+                    exe,
+                    data,
+                    host,
+                    &home,
+                )?);
                 // Claude Code keeps user MCP servers beside the default home, or
                 // inside a custom CLAUDE_CONFIG_DIR.
                 let path = if dir == home.join(".claude") {
@@ -99,7 +105,7 @@ pub fn install(
                 changes.push(stdio_mcp_file(path, exe, data)?);
             }
             Host::Codex => {
-                changes.push(hooks_file(dir.join("hooks.json"), exe, data, host)?);
+                changes.push(hooks_file(dir.join("hooks.json"), exe, data, host, &home)?);
                 changes.push(codex_mcp_file(dir.join("config.toml"), exe, data)?);
             }
             _ => unreachable!("only Claude Code and Codex use JSON hooks"),
@@ -461,6 +467,7 @@ fn hooks_file(
     exe: &str,
     data: Option<&str>,
     host: Host,
+    home: &Path,
 ) -> Result<(PathBuf, String)> {
     let mut doc = read_json(&path)?;
     let hooks = doc
@@ -472,8 +479,8 @@ fn hooks_file(
         .context("hooks must be an object")?;
     let command = format!(
         "{}{} hook {}{HOOK_MARKER}",
-        quote(exe),
-        data.map(|dir| format!(" --data-dir {}", quote(dir)))
+        shell_path(exe, home),
+        data.map(|dir| format!(" --data-dir {}", shell_path(dir, home)))
             .unwrap_or_default(),
         host.name()
     );
@@ -544,6 +551,48 @@ fn hooks_file(
 
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The path the user ran mib by, when it is the same file as the running
+/// binary. `current_exe` resolves symlinks on Linux, so a binary reached via a
+/// symlinked `~/.cargo` would otherwise lose its `$HOME` prefix.
+fn invoked_binary() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let invoked = std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .and_then(|arg| {
+            if arg.components().count() > 1 {
+                std::path::absolute(arg).ok()
+            } else {
+                std::env::split_paths(&std::env::var_os("PATH")?)
+                    .map(|dir| dir.join(&arg))
+                    .find(|path| path.is_file())
+            }
+        });
+    let same = |path: &Path| fs::canonicalize(path).ok() == fs::canonicalize(&exe).ok();
+    Ok(invoked
+        .filter(|path| path.is_absolute() && same(path))
+        .unwrap_or(exe))
+}
+
+/// Quote a path for a hook command, spelling a path under the user's home as
+/// `$HOME/...` so one settings file works on machines with different users.
+fn shell_path(path: &str, home: &Path) -> String {
+    let home = home.to_str().unwrap_or_default().trim_end_matches('/');
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => {
+            let mut escaped = String::with_capacity(rest.len());
+            for c in rest.chars() {
+                if matches!(c, '"' | '\\' | '$' | '`') {
+                    escaped.push('\\');
+                }
+                escaped.push(c);
+            }
+            format!("\"$HOME{escaped}\"")
+        }
+        _ => quote(path),
+    }
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
