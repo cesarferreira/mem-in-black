@@ -1355,7 +1355,8 @@ fn shares_topic(words: &[String], evidence: &str) -> bool {
     })
 }
 
-/// A light suffix stripper so `importer`, `imports` and `import` agree.
+/// A light suffix stripper so `importer`, `imports` and `import` agree, and
+/// `remove` agrees with `removed`.
 fn stem(word: &str) -> String {
     let word = word.to_lowercase();
     for (suffix, replacement) in [
@@ -1370,6 +1371,8 @@ fn stem(word: &str) -> String {
         ("es", ""),
         ("s", ""),
         ("y", "i"),
+        // Last, so `remove` agrees with `removed` and `removes`.
+        ("e", ""),
     ] {
         if let Some(root) = word.strip_suffix(suffix)
             && root.len() >= 4
@@ -1591,6 +1594,21 @@ fn summary_excerpt(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_forms_share_a_stem_and_short_words_stay_whole() {
+        for forms in [
+            ["remove", "removes", "removed", "removing"],
+            ["update", "updates", "updated", "updating"],
+            ["import", "imports", "imported", "importing"],
+        ] {
+            let stems: Vec<_> = forms.iter().map(|word| stem(word)).collect();
+            assert!(stems.iter().all(|s| *s == stems[0]), "{forms:?}: {stems:?}");
+        }
+        for word in ["code", "file", "mode", "note"] {
+            assert_eq!(stem(word), word);
+        }
+    }
 
     #[test]
     fn credentials_are_removed_and_ordinary_lines_are_kept() {
