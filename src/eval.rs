@@ -260,9 +260,18 @@ pub fn calibrate(
 /// recalled summaries: a file it names appears in a later tool call of the
 /// prompt's session within its next 60 records. A summary names its `Files:`;
 /// any record names the paths with an extension it mentions outside temporary
-/// directories. A record that names no file cannot be judged. Semantic matches
-/// are not replayed.
-pub fn replay(database: &Path, data: &Path, sample: usize) -> Result<Value> {
+/// directories. A record that names no file cannot be judged.
+///
+/// With a `model`, each prompt runs twice: keyword recall alone, then with
+/// semantic matches from vectors of the records before it. The report then
+/// covers the semantic run and adds what it changed: records only it
+/// delivered, records it displaced, and how often each kind was used.
+pub fn replay(
+    database: &Path,
+    data: &Path,
+    sample: usize,
+    model: Option<(&'static crate::embed::Spec, &crate::embed::Embedder)>,
+) -> Result<Value> {
     std::fs::create_dir_all(data)?;
     #[cfg(unix)]
     {
@@ -279,6 +288,61 @@ pub fn replay(database: &Path, data: &Path, sample: usize) -> Result<Value> {
     let store = Store::open(&storage)?;
     let copy = Connection::open(&storage.database)?;
     copy.execute("DELETE FROM deliveries", [])?;
+    // Built once from every stored vector; each prompt sees only the records
+    // that existed before it.
+    let mut indexed = Vec::new();
+    let index = match model {
+        Some((spec, _)) => {
+            let mut index = crate::embed::Index::default();
+            for (id, workspace, project, vector) in store.vectors(&spec.vector_key())? {
+                indexed.push(id);
+                index.insert(id, workspace, project, crate::embed::from_bytes(&vector));
+            }
+            // A model the store has no vectors for embeds every record now,
+            // as the worker would.
+            if indexed.is_empty()
+                && let Some((_, embedder)) = model
+            {
+                let started = Instant::now();
+                let mut after = 0;
+                loop {
+                    let batch = store.unembedded(&spec.vector_key(), after, 32)?;
+                    let Some((last, ..)) = batch.last() else {
+                        break;
+                    };
+                    after = *last;
+                    let texts: Vec<&str> = batch
+                        .iter()
+                        .map(|(_, _, _, body)| crate::hooks::cut(body, 4000))
+                        .collect();
+                    for ((id, workspace, project, _), vector) in
+                        batch.iter().zip(embedder.embed_documents(&texts)?)
+                    {
+                        indexed.push(*id);
+                        index.insert(*id, workspace.clone(), project.clone(), vector);
+                    }
+                }
+                eprintln!(
+                    "{}: embedded {} records in {:.0}s",
+                    spec.name,
+                    indexed.len(),
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            Some(index)
+        }
+        None => None,
+    };
+    // Records only semantic recall delivered and records it displaced, with
+    // [delivered, judged, used] counts by kind.
+    let mut added: std::collections::BTreeMap<String, [usize; 3]> = Default::default();
+    let mut displaced: std::collections::BTreeMap<String, [usize; 3]> = Default::default();
+    let (mut keyword_recalled, mut changed) = (0, 0);
+    // Atomics, since a semantic search callback may run on another thread.
+    let (embedding_us, queries) = (
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    );
 
     let mut statement = original.prepare(
         "SELECT p.id, p.source, p.session, p.body, p.workspace, p.project FROM events p
@@ -320,32 +384,90 @@ pub fn replay(database: &Path, data: &Path, sample: usize) -> Result<Value> {
             git_ref: None,
         };
         replayed += 1;
-        crate::hooks::recall(&store, &workspace, &source, &session, &prompt, None)?;
-        let delivered: Vec<(String, String)> = copy
-            .prepare(
-                "SELECT e.kind, e.body FROM deliveries d JOIN events e ON e.id = d.event_id
-                 WHERE d.source = ?1 AND d.session = ?2 AND d.shown AND d.\"trigger\" = 'prompt'",
-            )?
-            .query_map([&source, &session], |row| Ok((row.get(0)?, row.get(1)?)))?
+        let deliver =
+            |semantic: Option<crate::hooks::Semantic<'_>>| -> Result<Vec<(i64, String, String)>> {
+                crate::hooks::recall(&store, &workspace, &source, &session, &prompt, semantic)?;
+                let delivered = copy
+                .prepare(
+                    "SELECT e.id, e.kind, e.body FROM deliveries d JOIN events e ON e.id = d.event_id
+                     WHERE d.source = ?1 AND d.session = ?2 AND d.shown AND d.\"trigger\" = 'prompt'",
+                )?
+                .query_map([&source, &session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+                copy.execute("DELETE FROM deliveries", [])?;
+                Ok(delivered)
+            };
+        let tools: Vec<String> = later
+            .query_map(rusqlite::params![source, session, id], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        copy.execute("DELETE FROM deliveries", [])?;
+        let judge = |kind: &str, body: &str| -> (bool, bool) {
+            let files = named_files(kind, body);
+            let used = tools
+                .iter()
+                .any(|text| files.iter().any(|file| text.contains(file.as_str())));
+            (!files.is_empty(), used)
+        };
+        let delivered = match (model, &index) {
+            (Some((spec, embedder)), Some(index)) => {
+                let keyword = deliver(None)?;
+                keyword_recalled += usize::from(!keyword.is_empty());
+                let before: std::collections::HashSet<i64> = indexed
+                    .iter()
+                    .copied()
+                    .take_while(|&other| other < id)
+                    .collect();
+                let find = |text: &str, project: &str| {
+                    let started = Instant::now();
+                    let query = embedder.embed_query(text).ok();
+                    embedding_us.fetch_add(
+                        started.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let query = query?;
+                    let hits = index.search_filtered(
+                        &query,
+                        &crate::embed::Scope::Project(project),
+                        12,
+                        Some(&before),
+                    );
+                    Some(crate::embed::recall_hits(spec, hits))
+                };
+                let with = deliver(Some(&find))?;
+                let ids = |records: &[(i64, String, String)]| -> std::collections::HashSet<i64> {
+                    records.iter().map(|(id, ..)| *id).collect()
+                };
+                let (keyword_ids, with_ids) = (ids(&keyword), ids(&with));
+                changed += usize::from(keyword_ids != with_ids);
+                for (records, other, tally) in [
+                    (&with, &keyword_ids, &mut added),
+                    (&keyword, &with_ids, &mut displaced),
+                ] {
+                    for (record, kind, body) in records {
+                        if !other.contains(record) {
+                            let (judgeable, used) = judge(kind, body);
+                            let counts = tally.entry(kind.clone()).or_default();
+                            counts[0] += 1;
+                            counts[1] += usize::from(judgeable);
+                            counts[2] += usize::from(used);
+                        }
+                    }
+                }
+                with
+            }
+            _ => deliver(None)?,
+        };
         if delivered.is_empty() {
             continue;
         }
         recalled += 1;
-        let tools: Vec<String> = later
-            .query_map(rusqlite::params![source, session, id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
         let mut any_used = false;
-        for (kind, body) in delivered {
-            let files = named_files(&kind, &body);
-            let used = tools
-                .iter()
-                .any(|text| files.iter().any(|file| text.contains(file.as_str())));
+        for (_, kind, body) in delivered {
+            let (judgeable, used) = judge(&kind, &body);
             any_used |= used;
             let counts = kinds.entry(kind).or_default();
             counts[0] += 1;
-            counts[1] += usize::from(!files.is_empty());
+            counts[1] += usize::from(judgeable);
             counts[2] += usize::from(used);
         }
         helped += usize::from(any_used);
@@ -368,7 +490,29 @@ pub fn replay(database: &Path, data: &Path, sample: usize) -> Result<Value> {
             }),
         );
     }
+    let tally = |counts: &std::collections::BTreeMap<String, [usize; 3]>| {
+        let mut out = serde_json::Map::new();
+        let mut total = [0; 3];
+        for (kind, [count, judgeable, hits]) in counts {
+            total = [total[0] + count, total[1] + judgeable, total[2] + hits];
+            out.insert(kind.clone(), json!({"delivered": count, "judged": judgeable, "used": hits, "precision": share(*hits, *judgeable)}));
+        }
+        json!({"delivered": total[0], "judged": total[1], "used": total[2], "precision": share(total[2], total[1]), "by_kind": out})
+    };
+    let semantic = model.map(|(spec, _)| {
+        json!({
+            "model": spec.name,
+            "keyword_only_recall_rate": share(keyword_recalled, replayed),
+            "avg_query_embedding_ms": round(
+                embedding_us.into_inner() as f64 / 1000.0 / queries.into_inner().max(1) as f64
+            ),
+            "prompts_changed": share(changed, replayed),
+            "added": tally(&added),
+            "displaced": tally(&displaced),
+        })
+    });
     Ok(json!({
+        "semantic": semantic,
         "prompts": replayed,
         "recall_rate": share(recalled, replayed),
         "deliveries": delivered,

@@ -554,6 +554,16 @@ impl Index {
     }
 }
 
+/// Semantic hits as prompt recall uses them: matches under the model's
+/// assisted floor are dropped, and each kept one says whether it reaches the
+/// recall floor, where it counts without a shared keyword.
+pub fn recall_hits(spec: &Spec, hits: Vec<(i64, f32)>) -> Vec<(i64, bool)> {
+    hits.into_iter()
+        .filter(|(_, score)| *score >= spec.assisted_floor)
+        .map(|(id, score)| (id, score >= spec.recall_floor))
+        .collect()
+}
+
 /// The configured model, from `embeddings.json` in the data directory.
 pub fn configured(data: &Path) -> Result<Option<&'static Spec>> {
     let source = match fs::read_to_string(data.join("embeddings.json")) {
