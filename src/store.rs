@@ -285,6 +285,7 @@ impl Store {
             }
             if !rollback {
                 db.pragma_update(None, "journal_mode", "WAL")?;
+                sync_for_journal(&db)?;
             }
             let migration = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if version == 0 {
@@ -567,6 +568,7 @@ impl Store {
             mode == preferred,
             "SQLite did not switch to {preferred} journaling"
         );
+        sync_for_journal(&db)?;
         drop(guard);
         Ok(Self { db, lock, rollback })
     }
@@ -2154,7 +2156,23 @@ fn connect(path: &Path) -> Result<Connection> {
     db.busy_timeout(Duration::from_millis(900))?;
     // Forgotten records are overwritten, not left readable on free pages.
     db.pragma_update(None, "secure_delete", true)?;
+    sync_for_journal(&db)?;
     Ok(db)
+}
+
+/// With WAL, `NORMAL` syncs at checkpoints instead of on every commit, which
+/// cost a hook 20 to 60 ms in fsyncs. A crash of mib cannot lose a commit; a
+/// power loss can lose the last ones but cannot corrupt the database. Rollback
+/// journaling keeps `FULL`, which it needs to stay consistent.
+fn sync_for_journal(db: &Connection) -> Result<()> {
+    let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    let level = if mode.eq_ignore_ascii_case("wal") {
+        "NORMAL"
+    } else {
+        "FULL"
+    };
+    db.pragma_update(None, "synchronous", level)?;
+    Ok(())
 }
 
 fn open_lock(path: &Path) -> Result<File> {
@@ -2332,6 +2350,27 @@ mod tests {
         store.forget(&[ids[2]])?;
         assert_ne!(store.vector_fingerprint("m")?, before);
         assert_eq!(store.vectors("m")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn wal_connections_sync_at_checkpoints_and_rollback_ones_on_commit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let storage = Storage::resolve(Some(temp.path().join("data")))?;
+        let synchronous = |store: &Store| -> Result<i64> {
+            Ok(store
+                .db
+                .pragma_query_value(None, "synchronous", |row| row.get(0))?)
+        };
+        let store = Store::open(&storage)?;
+        assert_eq!(store.journal_mode()?, "wal");
+        assert_eq!(synchronous(&store)?, 1, "NORMAL");
+        drop(store);
+        let mut store = Store::open(&storage)?;
+        store.rollback = true;
+        let store = store.configure_journal(&storage)?;
+        assert_eq!(store.journal_mode()?, "delete");
+        assert_eq!(synchronous(&store)?, 2, "FULL");
         Ok(())
     }
 
