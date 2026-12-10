@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] - 2026-12-10
+
+### 🚀 Features
+
+- Mib eval --replay --semantic measures what semantic recall adds ([#45](https://github.com/cesarferreira/mem-in-black/issues/45))
+
+### 🐛 Bug Fixes
+
+- Hook commands use $HOME so settings work across machines
+
+### ⚡ Performance
+
+- Prompt recall reads indexes instead of whole records ([#42](https://github.com/cesarferreira/mem-in-black/issues/42))
+- The worker stops rescanning the store while idle ([#43](https://github.com/cesarferreira/mem-in-black/issues/43))
+- Hooks skip per-commit fsyncs and search semantically while writing ([#44](https://github.com/cesarferreira/mem-in-black/issues/44))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update yanked serde and pin-project-lite in Cargo.lock ([#40](https://github.com/cesarferreira/mem-in-black/issues/40))
 ## [0.5.0] - 2026-12-09
 
 ### 🚀 Features
