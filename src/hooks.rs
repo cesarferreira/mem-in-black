@@ -135,7 +135,7 @@ pub fn handle(
                 return Ok(None);
             };
             Ok(
-                recall(store, &workspace, source, session, &prompt, semantic)?
+                timed_recall(store, &workspace, source, session, &prompt, semantic)?
                     .map(|context| recall_response("UserPromptSubmit", context)),
             )
         }
@@ -153,7 +153,7 @@ pub fn handle(
             }
             let prompt = clean(&event.prompt, 1600);
             let context = if host.recalls_on_submit() {
-                recall(store, &workspace, source, session, &prompt, semantic)
+                timed_recall(store, &workspace, source, session, &prompt, semantic)
                     .context("selecting context")?
             } else {
                 None
@@ -974,6 +974,42 @@ fn action_recall(
     let states = checkout_states(&workspace, &shown);
     store.record_delivery(source, session, "action", &shown, &[], |records| {
         render(&workspace, records, &statuses, &states)
+    })
+}
+
+/// Time prompt recall may take. The agent kills a hook after 5 seconds and
+/// drops its output, so a slow recall is skipped and the prompt still recorded.
+const RECALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`recall`] within [`RECALL_BUDGET`]: `None` when it runs out of time.
+fn timed_recall(
+    store: &Store,
+    workspace: &Workspace,
+    source: &str,
+    session: &str,
+    prompt: &str,
+    semantic: Option<Semantic<'_>>,
+) -> Result<Option<String>> {
+    match store.within(RECALL_BUDGET, || {
+        recall(store, workspace, source, session, prompt, semantic)
+    }) {
+        Err(error) if interrupted(&error) => {
+            if std::env::var_os("MIB_DEBUG").is_some() {
+                eprintln!("Mem in Black recall: skipped after {RECALL_BUDGET:?}");
+            }
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
+fn interrupted(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::OperationInterrupted
+        )
     })
 }
 
