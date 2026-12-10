@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA: i64 = 18;
+const SCHEMA: i64 = 19;
 /// A record delivered and ignored in this many sessions, and never used, is
 /// demoted from automatic recall.
 pub const DEMOTED_AFTER: i64 = 3;
@@ -25,6 +25,39 @@ pub type VectorRow = (i64, String, String, Vec<u8>);
 pub type PendingText = (i64, String, String, String);
 
 const RECORD_COLUMNS: &str = "e.id, e.source, e.session, e.kind, e.body, e.workspace, e.head, e.created_at, e.turn_id, e.project, e.git_ref";
+/// Prompt recall's keyword matches. They are filtered and ranked on the
+/// keyword index and `events_scope` alone, and only the 12 kept records are
+/// read: `project`, `superseded_by` and the later columns sit after `body`, so
+/// reading one of them from a long record reads its whole body.
+fn recall_sql() -> String {
+    format!(
+        "WITH hits AS MATERIALIZED (
+           SELECT rowid AS id, bm25(event_search) AS rank FROM event_search WHERE event_search MATCH ?1
+         )
+         SELECT {RECORD_COLUMNS} FROM (
+           SELECT s.id, s.workspace = ?3 AS here, h.rank FROM hits h
+           JOIN events s INDEXED BY events_scope ON s.id = h.id
+           WHERE s.project = ?2 AND (s.source != ?4 OR s.session != ?5)
+             AND s.superseded_by IS NULL
+             AND s.created_at > unixepoch() - 15552000
+             AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.source = ?4 AND d.session = ?5 AND d.event_id = s.id)
+           ORDER BY here DESC, h.rank, s.id DESC LIMIT 12
+         ) t JOIN events e ON e.id = t.id
+         ORDER BY t.here DESC, t.rank, t.id DESC"
+    )
+}
+
+/// The records `term_rarity` counts terms against, read from the
+/// `events_scope` and `events_turn` indexes alone.
+const RARITY_SCOPE_SQL: &str = "SELECT e.id FROM events e INDEXED BY events_scope
+    WHERE e.project = ?1 AND (e.source != ?2 OR e.session != ?3)
+      AND e.superseded_by IS NULL AND (e.kind != 'prompt' OR EXISTS (
+        SELECT 1 FROM events r INDEXED BY events_turn
+         WHERE r.source = e.source AND r.session = e.session
+           AND r.workspace = e.workspace AND r.turn_id IS e.turn_id AND r.id > e.id
+           AND r.kind = 'tool' AND r.superseded_by IS NULL
+      ))";
+
 const MEMORY_FILTER: &str = "(
     e.kind IN ('note', 'observation') OR (e.kind = 'summary' AND (
         e.source = 'claude-mem' OR EXISTS (
@@ -456,6 +489,19 @@ impl Store {
                      CREATE INDEX IF NOT EXISTS deliveries_event ON deliveries(event_id, used);",
                 )?;
             }
+            if version < 19 {
+                // `project`, `superseded_by` and `turn_id` sit after `body`, so
+                // reading them from a long record reads its whole body. These
+                // indexes hold every column prompt recall filters on, so a
+                // prompt reads no record it does not show.
+                migration.execute_batch(
+                    "DROP INDEX IF EXISTS events_project;
+                     CREATE INDEX IF NOT EXISTS events_scope
+                       ON events(project, superseded_by, kind, source, session, workspace, turn_id, created_at);
+                     CREATE INDEX IF NOT EXISTS events_turn
+                       ON events(source, session, workspace, turn_id, kind, superseded_by);",
+                )?;
+            }
             migration.pragma_update(None, "user_version", SCHEMA)?;
             migration.commit()?;
         }
@@ -511,6 +557,23 @@ impl Store {
         Ok(self
             .db
             .pragma_query_value(None, "data_version", |row| row.get(0))?)
+    }
+
+    /// Runs `work`, interrupting any query still running after `budget`.
+    /// The interrupted query returns an error. Nothing is interrupted once
+    /// `work` returns.
+    pub fn within<T>(&self, budget: std::time::Duration, work: impl FnOnce() -> T) -> T {
+        let handle = self.db.get_interrupt_handle();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(budget) {
+                handle.interrupt();
+            }
+        });
+        let result = work();
+        drop(done);
+        let _ = watchdog.join();
+        result
     }
 
     fn read_guard(&self) -> Result<Option<DatabaseGuard<'_>>> {
@@ -677,14 +740,7 @@ impl Store {
         source: &str,
         session: &str,
     ) -> Result<Vec<Record>> {
-        self.query(&format!(
-            "SELECT {RECORD_COLUMNS} FROM event_search JOIN events e ON e.id = event_search.rowid
-             WHERE event_search MATCH ?1 AND e.project = ?2 AND (e.source != ?4 OR e.session != ?5)
-               AND e.superseded_by IS NULL
-               AND e.created_at > unixepoch() - 15552000
-               AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.source = ?4 AND d.session = ?5 AND d.event_id = e.id)
-             ORDER BY e.workspace = ?3 DESC, bm25(event_search), e.id DESC LIMIT 12"
-        ), params![fts, project, root, source, session])
+        self.query(&recall_sql(), params![fts, project, root, source, session])
     }
 
     /// Apply the recall filters to semantic matches, keeping their order.
@@ -724,28 +780,24 @@ impl Store {
         session: &str,
     ) -> Result<std::collections::HashMap<String, f64>> {
         let _guard = self.read_guard()?;
-        let scope = "e.project = ?1 AND (e.source != ?2 OR e.session != ?3)
-            AND e.superseded_by IS NULL AND (e.kind != 'prompt' OR EXISTS (
-                SELECT 1 FROM events r WHERE r.source = e.source AND r.session = e.session
-                   AND r.workspace = e.workspace AND r.turn_id IS e.turn_id AND r.id > e.id
-                   AND r.kind = 'tool' AND r.superseded_by IS NULL
-            ))";
-        let total: i64 = self.db.query_row(
-            &format!("SELECT count(*) FROM events e WHERE {scope}"),
-            params![project, source, session],
-            |row| row.get(0),
-        )?;
-        let mut frequency = self.db.prepare(&format!(
-            "SELECT count(*) FROM event_search JOIN events e ON e.id = event_search.rowid
-             WHERE event_search MATCH ?4 AND {scope}"
-        ))?;
+        // Each term is counted on the keyword index alone, so no record is read.
+        let scope: std::collections::HashSet<i64> = self
+            .db
+            .prepare(RARITY_SCOPE_SQL)?
+            .query_map(params![project, source, session], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut matches = self
+            .db
+            .prepare("SELECT rowid FROM event_search WHERE event_search MATCH ?1")?;
         let mut rarity = std::collections::HashMap::new();
+        let records = scope.len().max(1) as f64 + 1.0;
         for term in terms {
             let query = format!("\"{}\"", term.replace('"', ""));
-            let documents: i64 =
-                frequency.query_row(params![project, source, session, query], |row| row.get(0))?;
+            let mut documents = 0usize;
+            for id in matches.query_map([query], |row| row.get::<_, i64>(0))? {
+                documents += usize::from(scope.contains(&id?));
+            }
             if documents > 0 {
-                let records = total.max(1) as f64 + 1.0;
                 rarity.insert(
                     term.clone(),
                     (records / documents as f64).ln() / records.ln(),
@@ -2123,6 +2175,87 @@ fn row_record(row: &Row<'_>) -> rusqlite::Result<Record> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every prompt runs these. Reading a record they filter on reads its
+    /// whole body, which made prompt hooks take seconds on a busy disk.
+    #[test]
+    fn prompt_recall_filters_on_indexes_without_reading_records() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(&Storage::resolve(Some(temp.path().join("data")))?)?;
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>> {
+            Ok(store
+                .db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(params, |row| row.get(3))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let recall = plan(&recall_sql(), &[&"word", &"p", &"r", &"s", &"x"])?;
+        let rarity = plan(RARITY_SCOPE_SQL, &[&"p", &"s", &"x"])?;
+        for step in recall.iter().chain(&rarity) {
+            if step.starts_with("SEARCH s ")
+                || step.starts_with("SEARCH e ")
+                || step.starts_with("SEARCH r ")
+            {
+                assert!(
+                    step.contains("COVERING INDEX") || step.contains("INTEGER PRIMARY KEY"),
+                    "{step}"
+                );
+            }
+            assert!(
+                !["SCAN e", "SCAN s", "SCAN r"]
+                    .iter()
+                    .any(|scan| step == scan || step.starts_with(&format!("{scan} "))),
+                "{step}"
+            );
+        }
+        // Only the kept matches are read in full, after the limit.
+        let full_read = recall
+            .iter()
+            .position(|step| step.contains("INTEGER PRIMARY KEY"));
+        let scope = recall
+            .iter()
+            .position(|step| step.contains("COVERING INDEX events_scope"));
+        assert!(scope < full_read && full_read.is_some(), "{recall:?}");
+        assert!(
+            rarity
+                .iter()
+                .any(|step| step.contains("COVERING INDEX events_turn")),
+            "{rarity:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_query_past_its_budget_is_interrupted_and_later_ones_run() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(&Storage::resolve(Some(temp.path().join("data")))?)?;
+        let slow = store.within(std::time::Duration::from_millis(50), || {
+            store.db.query_row(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        });
+        assert!(matches!(
+            slow,
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+        let fast = store.within(std::time::Duration::from_secs(5), || {
+            store
+                .db
+                .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+        })?;
+        assert_eq!(fast, 1);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT 2", [], |row| row.get::<_, i64>(0))?,
+            2
+        );
+        Ok(())
+    }
 
     #[test]
     fn checkpointing_a_legacy_wal_preserves_memory() -> Result<()> {
