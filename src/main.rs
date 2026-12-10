@@ -83,6 +83,11 @@ enum Command {
         /// through prompt recall.
         #[arg(long, conflicts_with = "models")]
         replay: bool,
+        /// With --replay, also run each prompt with semantic search and report
+        /// what it adds. Uses the configured embedding model, or the one named
+        /// (downloaded on first use; records are embedded for the run).
+        #[arg(long, requires = "replay", num_args = 0..=1, default_missing_value = "", value_name = "MODEL")]
+        semantic: Option<String>,
         #[arg(long, default_value_t = 300)]
         sample: usize,
         /// Comma-separated embedding models to compare, downloaded on first use.
@@ -210,12 +215,7 @@ fn main() -> Result<()> {
                     std::time::Duration::from_millis(900),
                     false,
                 )?;
-                Some(
-                    hits.into_iter()
-                        .filter(|(_, score)| *score >= spec.assisted_floor)
-                        .map(|(id, score)| (id, score >= spec.recall_floor))
-                        .collect(),
-                )
+                Some(embed::recall_hits(spec, hits))
             };
             match Store::open(&data)
                 .context("opening memory store")
@@ -257,12 +257,37 @@ fn main() -> Result<()> {
         Command::Eval {
             database,
             replay,
+            semantic,
             sample,
             models,
         } => {
             let temp = tempfile::tempdir()?;
             if replay {
-                let report = eval::replay(&database, &temp.path().join("data"), sample)?;
+                let model = match semantic.as_deref() {
+                    None => None,
+                    Some(name) => {
+                        let spec = if name.is_empty() {
+                            embed::configured(&data.directory)?.context(
+                                "no embedding model is configured. Run `mib embeddings enable` or name a model.",
+                            )?
+                        } else {
+                            let spec = embed::spec(name)?;
+                            embed::install(&data.directory, spec, io::stderr().is_terminal())?;
+                            spec
+                        };
+                        Some((
+                            spec,
+                            embed::Embedder::load(&data.directory, spec)
+                                .context("loading the embedding model")?,
+                        ))
+                    }
+                };
+                let report = eval::replay(
+                    &database,
+                    &temp.path().join("data"),
+                    sample,
+                    model.as_ref().map(|(spec, embedder)| (*spec, embedder)),
+                )?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
