@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA: i64 = 19;
+const SCHEMA: i64 = 20;
 /// A record delivered and ignored in this many sessions, and never used, is
 /// demoted from automatic recall.
 pub const DEMOTED_AFTER: i64 = 3;
@@ -57,6 +57,23 @@ const RARITY_SCOPE_SQL: &str = "SELECT e.id FROM events e INDEXED BY events_scop
            AND r.workspace = e.workspace AND r.turn_id IS e.turn_id AND r.id > e.id
            AND r.kind = 'tool' AND r.superseded_by IS NULL
       ))";
+
+/// Shown recalls ready to judge: their session has run 60 more tools or
+/// replies since, or has been quiet for 30 minutes. The worker runs this every
+/// 30 seconds; `events_activity` answers the session checks without reading
+/// records, whose `created_at` sits after `body`.
+const JUDGE_READY_SQL: &str = "SELECT d.rowid, d.source, d.session, d.delivered_at, e.body
+    FROM deliveries d JOIN events e ON e.id = d.event_id
+    WHERE d.used IS NULL AND d.shown AND d.delivered_at IS NOT NULL
+      AND d.\"trigger\" != 'action' AND e.kind = 'summary'
+      AND ((SELECT count(*) FROM (SELECT 1 FROM events l INDEXED BY events_activity
+              WHERE l.source = d.source AND l.session = d.session
+                AND l.kind IN ('tool', 'assistant') AND l.created_at >= d.delivered_at
+              LIMIT 60)) = 60
+        OR max(d.delivered_at, coalesce((SELECT max(l.created_at) FROM events l INDEXED BY events_activity
+              WHERE l.source = d.source AND l.session = d.session), 0))
+             <= unixepoch() - 1800)
+    ORDER BY d.delivered_at";
 
 const MEMORY_FILTER: &str = "(
     e.kind IN ('note', 'observation') OR (e.kind = 'summary' AND (
@@ -500,6 +517,15 @@ impl Store {
                        ON events(project, superseded_by, kind, source, session, workspace, turn_id, created_at);
                      CREATE INDEX IF NOT EXISTS events_turn
                        ON events(source, session, workspace, turn_id, kind, superseded_by);",
+                )?;
+            }
+            if version < 20 {
+                // The worker's judge pass reads when each session was last
+                // active every 30 seconds; `vectors_model` lets it check
+                // whether stored vectors changed without reading them.
+                migration.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS events_activity ON events(source, session, created_at, kind);
+                     CREATE INDEX IF NOT EXISTS vectors_model ON vectors(model);",
                 )?;
             }
             migration.pragma_update(None, "user_version", SCHEMA)?;
@@ -1419,16 +1445,52 @@ impl Store {
     }
 
     /// Every stored vector for `model` with its record's workspace and project.
+    /// Workspaces and projects come from `events_scope`, since `events` keeps
+    /// them after `body`, and the vectors are read in storage order, so the
+    /// rebuild neither reads record bodies nor sorts vectors in a temp file.
     pub fn vectors(&self, model: &str) -> Result<Vec<VectorRow>> {
         let _guard = self.read_guard()?;
-        let mut statement = self.db.prepare(
-            "SELECT e.id, e.workspace, e.project, v.vector FROM vectors v
-             JOIN events e ON e.id = v.event_id WHERE v.model = ?1 ORDER BY e.id",
-        )?;
-        let rows = statement.query_map([model], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut places: HashMap<i64, (String, String)> = self
+            .db
+            .prepare("SELECT id, workspace, project FROM events INDEXED BY events_scope")?
+            .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?;
+        // `+model` keeps the scan in `event_id` order instead of following
+        // `vectors_model` to each row.
+        let mut statement = self
+            .db
+            .prepare("SELECT event_id, vector FROM vectors WHERE +model = ?1 ORDER BY event_id")?;
+        let mut rows = statement.query([model])?;
+        let mut vectors = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if let Some((workspace, project)) = places.remove(&id) {
+                vectors.push((id, workspace, project, row.get(1)?));
+            }
+        }
+        Ok(vectors)
+    }
+
+    /// The largest record id, or 0 with no records.
+    pub fn newest_event_id(&self) -> Result<i64> {
+        let _guard = self.read_guard()?;
+        Ok(self
+            .db
+            .query_row("SELECT coalesce(max(id), 0) FROM events", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// How many vectors `model` has and the sum of their record ids, read from
+    /// `vectors_model` alone. The worker compares it to skip reloading an
+    /// unchanged index.
+    pub fn vector_fingerprint(&self, model: &str) -> Result<(i64, i64)> {
+        let _guard = self.read_guard()?;
+        Ok(self.db.query_row(
+            "SELECT count(*), coalesce(sum(event_id), 0) FROM vectors WHERE model = ?1",
+            [model],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
     }
 
     /// The records for `ids` that still exist and are not superseded, in the given order.
@@ -1675,20 +1737,7 @@ impl Store {
     /// deliveries it judged.
     pub fn judge_deliveries(&self, limit: i64) -> Result<usize> {
         let read = self.read_guard()?;
-        let mut ready = self.db.prepare(
-            "SELECT d.rowid, d.source, d.session, d.delivered_at, e.body
-             FROM deliveries d JOIN events e ON e.id = d.event_id
-             WHERE d.used IS NULL AND d.shown AND d.delivered_at IS NOT NULL
-               AND d.\"trigger\" != 'action' AND e.kind = 'summary'
-               AND ((SELECT count(*) FROM (SELECT 1 FROM events l
-                       WHERE l.source = d.source AND l.session = d.session
-                         AND l.kind IN ('tool', 'assistant') AND l.created_at >= d.delivered_at
-                       LIMIT 60)) = 60
-                 OR max(d.delivered_at, coalesce((SELECT max(l.created_at) FROM events l
-                       WHERE l.source = d.source AND l.session = d.session), 0))
-                      <= unixepoch() - 1800)
-             ORDER BY d.delivered_at",
-        )?;
+        let mut ready = self.db.prepare(JUDGE_READY_SQL)?;
         let mut rows = ready.query([])?;
         // Rows that cannot be checked cost only parsing, so they do not count
         // toward the limit.
@@ -2191,6 +2240,15 @@ mod tests {
         };
         let recall = plan(&recall_sql(), &[&"word", &"p", &"r", &"s", &"x"])?;
         let rarity = plan(RARITY_SCOPE_SQL, &[&"p", &"s", &"x"])?;
+        // The worker's judge pass runs every 30 seconds.
+        let judge = plan(JUDGE_READY_SQL, &[])?;
+        assert!(
+            judge
+                .iter()
+                .filter(|step| step.starts_with("SEARCH l "))
+                .all(|step| step.contains("COVERING INDEX events_activity")),
+            "{judge:?}"
+        );
         for step in recall.iter().chain(&rarity) {
             if step.starts_with("SEARCH s ")
                 || step.starts_with("SEARCH e ")
@@ -2222,6 +2280,58 @@ mod tests {
                 .any(|step| step.contains("COVERING INDEX events_turn")),
             "{rarity:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn vectors_load_with_their_places_and_the_fingerprint_tracks_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(&Storage::resolve(Some(temp.path().join("data")))?)?;
+        let workspace = Workspace::read(temp.path());
+        for body in ["first record", "second record", "third record"] {
+            store.record(Observation {
+                source: "manual",
+                session: "fixture",
+                key: None,
+                turn_id: None,
+                kind: "note",
+                body,
+                workspace: &workspace,
+                source_bytes: None,
+            })?;
+        }
+        let ids: Vec<i64> = store
+            .db
+            .prepare("SELECT id FROM events ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(store.vector_fingerprint("m")?, (0, 0));
+        // Saved out of order, with one vector from another model.
+        store.save_vectors("m", &[(ids[2], vec![3]), (ids[0], vec![1])])?;
+        store.save_vectors("other", &[(ids[1], vec![2])])?;
+        let loaded = store.vectors("m")?;
+        assert_eq!(
+            loaded,
+            vec![
+                (
+                    ids[0],
+                    workspace.root.clone(),
+                    workspace.project.clone(),
+                    vec![1]
+                ),
+                (
+                    ids[2],
+                    workspace.root.clone(),
+                    workspace.project.clone(),
+                    vec![3]
+                ),
+            ]
+        );
+        let before = store.vector_fingerprint("m")?;
+        assert_eq!(before, (2, ids[0] + ids[2]));
+        store.forget(&[ids[2]])?;
+        assert_ne!(store.vector_fingerprint("m")?, before);
+        assert_eq!(store.vectors("m")?.len(), 1);
         Ok(())
     }
 

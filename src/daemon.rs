@@ -403,6 +403,9 @@ impl Semantic {
         };
         load()?;
         let mut rebuilt = Instant::now() - Duration::from_secs(3600);
+        // The stored vectors the index holds, as `Store::vector_fingerprint`
+        // counts them. While they match, the periodic reload is skipped.
+        let mut loaded_vectors = None::<(i64, i64)>;
         // The last record embedded: the search for the next ones starts after
         // it, not at the first record. Each index rebuild starts over.
         let mut cursor = 0;
@@ -411,15 +414,22 @@ impl Semantic {
         // without vectors.
         let mut pass = || -> Result<()> {
             // Reload from storage now and then so forgotten records leave the index.
+            // Reading every vector is skipped while none was added or removed.
+            // The search for records without vectors still starts over, so a
+            // record it passed, such as one that failed to embed, is retried.
             if rebuilt.elapsed() > Duration::from_secs(600) {
                 cursor = 0;
-                let mut index = Index::default();
-                for (id, workspace, project, vector) in store.vectors(&spec.vector_key())? {
-                    index.insert(id, workspace, project, embed::from_bytes(&vector));
+                let stored = store.vector_fingerprint(&spec.vector_key())?;
+                if loaded_vectors != Some(stored) {
+                    let mut index = Index::default();
+                    for (id, workspace, project, vector) in store.vectors(&spec.vector_key())? {
+                        index.insert(id, workspace, project, embed::from_bytes(&vector));
+                    }
+                    *self.index.write().unwrap_or_else(|e| e.into_inner()) = index;
+                    self.ready.store(true, Ordering::Release);
+                    self.revision.fetch_add(1, Ordering::Release);
+                    loaded_vectors = Some(stored);
                 }
-                *self.index.write().unwrap_or_else(|e| e.into_inner()) = index;
-                self.ready.store(true, Ordering::Release);
-                self.revision.fetch_add(1, Ordering::Release);
                 rebuilt = Instant::now();
             }
             let loaded = self.embedder().is_some();
@@ -441,8 +451,15 @@ impl Semantic {
                 release_memory();
                 return Ok(());
             }
+            // Read before the search: a record added after it has a larger id,
+            // so moving the cursor here cannot skip one.
+            let newest = store.newest_event_id()?;
             let batch = store.unembedded(&spec.vector_key(), cursor, 16)?;
             if batch.is_empty() {
+                // Every record up to `newest` has a vector. Without this, each
+                // idle check searched again from the last embedded record, or
+                // from the first one after a reload: every record, twice a second.
+                cursor = cursor.max(newest);
                 thread::sleep(Duration::from_millis(500));
                 return Ok(());
             }
@@ -477,6 +494,12 @@ impl Semantic {
                     }
                 };
                 store.save_vectors(&spec.vector_key(), &[(id, embed::to_bytes(&vector))])?;
+                // Each saved vector is new for this model, since `unembedded`
+                // returns only records without one, and is in the index now.
+                if let Some((count, sum)) = &mut loaded_vectors {
+                    *count += 1;
+                    *sum += id;
+                }
                 cursor = id;
                 self.index
                     .write()
