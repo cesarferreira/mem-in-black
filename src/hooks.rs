@@ -65,7 +65,7 @@ struct Input {
 
 /// Semantic matches for a prompt within a project, ranked. `true` marks a
 /// match strong enough on its own; `false` needs a shared keyword as well.
-pub type Semantic<'a> = &'a dyn Fn(&str, &str) -> Option<Vec<(i64, bool)>>;
+pub type Semantic<'a> = &'a (dyn Fn(&str, &str) -> Option<Vec<(i64, bool)>> + Sync);
 
 pub fn handle(
     store: &Store,
@@ -145,23 +145,49 @@ pub fn handle(
                 .as_bytes()
                 .windows(b"<private>".len())
                 .any(|slice| slice.eq_ignore_ascii_case(b"<private>"));
-            store
-                .set_private(source, session, turn_id, private)
-                .context("saving turn privacy")?;
-            if private || machine_prompt(&event.prompt) {
-                return Ok(None);
-            }
+            let skip = private || machine_prompt(&event.prompt);
             let prompt = clean(&event.prompt, 1600);
-            let context = if host.recalls_on_submit() {
-                timed_recall(store, &workspace, source, session, &prompt, semantic)
+            let recalls = !skip && host.recalls_on_submit();
+            // Semantic search waits on the worker's model, the slowest step of
+            // a prompt. It starts now, with the text `recall` will search for,
+            // and runs while the privacy write and keyword search do.
+            let query = crate::distill::strip_attachments(&prompt);
+            std::thread::scope(|scope| {
+                let early = semantic
+                    .filter(|_| recalls)
+                    .map(|find| scope.spawn(|| find(&query, &workspace.project)));
+                store
+                    .set_private(source, session, turn_id, private)
+                    .context("saving turn privacy")?;
+                if skip {
+                    return Ok(None);
+                }
+                let early = early.map(|search| search.join().ok().flatten());
+                let prefetched = |text: &str, project: &str| {
+                    if text == query && project == workspace.project {
+                        early.clone().flatten()
+                    } else {
+                        semantic.and_then(|find| find(text, project))
+                    }
+                };
+                let context = if recalls {
+                    timed_recall(
+                        store,
+                        &workspace,
+                        source,
+                        session,
+                        &prompt,
+                        semantic.map(|_| &prefetched as Semantic<'_>),
+                    )
                     .context("selecting context")?
-            } else {
-                None
-            };
-            let key = turn_id.map(|turn| format!("prompt:{turn}"));
-            write("prompt", &prompt, key.as_deref(), event.prompt.len())
-                .context("storing prompt")?;
-            Ok(context.map(|context| recall_response("UserPromptSubmit", context)))
+                } else {
+                    None
+                };
+                let key = turn_id.map(|turn| format!("prompt:{turn}"));
+                write("prompt", &prompt, key.as_deref(), event.prompt.len())
+                    .context("storing prompt")?;
+                Ok(context.map(|context| recall_response("UserPromptSubmit", context)))
+            })
         }
         "Stop" if !store.is_private(source, session, turn_id)? => {
             if let Some(message) = &event.last_assistant_message {
@@ -1790,6 +1816,56 @@ Result:
                 .as_str()?
                 .to_owned(),
         )
+    }
+
+    #[test]
+    fn a_prompt_starts_semantic_search_once_beside_the_keyword_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(&Storage::resolve(Some(temp.path().join("data"))).unwrap()).unwrap();
+        let cwd = temp.path().to_str().unwrap();
+        let prompt =
+            |text: &str| json!({"cwd": cwd, "hook_event_name": "UserPromptSubmit", "prompt": text});
+        let calls = std::sync::Mutex::new(Vec::new());
+        let find = |text: &str, _: &str| {
+            calls
+                .lock()
+                .unwrap()
+                .push((text.to_owned(), std::thread::current().id()));
+            None
+        };
+        send(
+            &store,
+            Host::Claude,
+            "a",
+            prompt("why do reconnect attempts give up early [Image #1]"),
+            Some(&find),
+        );
+        let seen = calls.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        // The text recall searches for, without the attachment placeholder.
+        assert_eq!(seen[0].0.trim(), "why do reconnect attempts give up early");
+        assert_ne!(seen[0].1, std::thread::current().id());
+
+        calls.lock().unwrap().clear();
+        send(
+            &store,
+            Host::Claude,
+            "a",
+            prompt("<private> my token is x"),
+            Some(&find),
+        );
+        send(
+            &store,
+            Host::Claude,
+            "a",
+            prompt("<task-notification>done</task-notification>"),
+            Some(&find),
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "private and harness prompts are not searched"
+        );
     }
 
     #[test]
