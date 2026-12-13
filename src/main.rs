@@ -88,8 +88,17 @@ enum Command {
         /// (downloaded on first use; records are embedded for the run).
         #[arg(long, requires = "replay", num_args = 0..=1, default_missing_value = "", value_name = "MODEL")]
         semantic: Option<String>,
+        /// With --replay, have a model grade each delivered record as useful,
+        /// related or irrelevant. Uses the summary model settings, with the
+        /// model named here if one is (for example `sonnet`).
+        #[arg(long, requires = "replay", num_args = 0..=1, default_missing_value = "", value_name = "MODEL")]
+        judge: Option<String>,
         #[arg(long, default_value_t = 300)]
         sample: usize,
+        /// With --replay, skip this many prompts before sampling, so that a
+        /// second run with an offset below the sampling step replays other prompts.
+        #[arg(long, requires = "replay", default_value_t = 0)]
+        offset: usize,
         /// Comma-separated embedding models to compare, downloaded on first use.
         #[arg(long, value_delimiter = ',')]
         models: Vec<String>,
@@ -258,7 +267,9 @@ fn main() -> Result<()> {
             database,
             replay,
             semantic,
+            judge,
             sample,
+            offset,
             models,
         } => {
             let temp = tempfile::tempdir()?;
@@ -282,11 +293,23 @@ fn main() -> Result<()> {
                         ))
                     }
                 };
+                let judge = match judge {
+                    None => None,
+                    Some(name) => {
+                        let mut settings = summaries::load(&data.directory)?;
+                        if !name.is_empty() {
+                            settings.model = name;
+                        }
+                        Some(settings)
+                    }
+                };
                 let report = eval::replay(
                     &database,
                     &temp.path().join("data"),
                     sample,
+                    offset,
                     model.as_ref().map(|(spec, embedder)| (*spec, embedder)),
+                    judge.as_ref(),
                 )?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
