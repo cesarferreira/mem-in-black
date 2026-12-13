@@ -31,6 +31,11 @@ Everything runs on your machine: no account, no telemetry. By default, Claude
 Haiku writes summaries through your Claude Code login (`mib summaries disable`
 keeps that local too).
 
+On 12 follow-up coding tasks run 5 times each, Claude Code (Haiku) finished
+**60 of 60 with mib and 38 of 60 without**, at about the same cost per run.
+Handoffs between agents went from 0/15 to 15/15. See the
+[benchmark results](bench/results/2026-12-haiku.md).
+
 | Cost | |
 | --- | --- |
 | Context per recall | ~300 tokens on average |
