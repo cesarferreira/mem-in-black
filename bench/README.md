@@ -18,6 +18,8 @@ same task runs with the seeded memory (**with**) and with an empty one
 (**without**). Both arms use the same hooks, MCP server, model and prompt, so
 the only difference is what the memory holds.
 
+Published results: [results/2026-12-haiku.md](results/2026-12-haiku.md).
+
 ## Run it
 
 ```sh
