@@ -5326,6 +5326,69 @@ fn eval_replay_judges_recalled_records_and_never_sees_later_ones() {
 }
 
 #[test]
+fn eval_replay_asks_a_model_to_grade_each_recalled_record() {
+    let workspace = Workspace::new();
+    workspace.hook(
+        "claude",
+        "old",
+        "PostToolUse",
+        json!({"tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":"cat src/importer.rs"},"tool_response":"importer rejects sdk_session_id column"}),
+    );
+    workspace.hook(
+        "claude",
+        "new",
+        "UserPromptSubmit",
+        json!({"prompt":"the importer rejects the sdk_session_id column again"}),
+    );
+    workspace.hook(
+        "claude",
+        "new",
+        "PostToolUse",
+        json!({"tool_name":"Bash","tool_use_id":"t2","tool_input":{"command":"sed -n 1,40p src/importer.rs"},"tool_response":"fn import()"}),
+    );
+    let calls = workspace.temp.path().join("calls");
+    std::fs::create_dir(&calls).unwrap();
+    let dir = calls.display();
+    fake_claude(
+        &workspace,
+        &format!(
+            r#"printf '%s\n' "$@" > "{dir}/args"; cat > "{dir}/stdin"
+echo '{{"type":"result","is_error":false,"result":"[{{\"record\": 1, \"verdict\": \"useful\"}}]","usage":{{"input_tokens":700,"output_tokens":20}}}}'"#
+        ),
+        json!({}),
+    );
+
+    let database = workspace.temp.path().join("data/memory.sqlite3");
+    let report: Value = serde_json::from_str(&workspace.run(
+        &[
+            "eval",
+            "--replay",
+            "--judge=sonnet",
+            database.to_str().unwrap(),
+        ],
+        None,
+    ))
+    .unwrap();
+    let judge = &report["llm_judge"];
+    assert_eq!(judge["model"], "sonnet", "{report}");
+    assert_eq!(judge["prompts_graded"], 1, "{report}");
+    assert_eq!(judge["failed_calls"], 0, "{report}");
+    assert_eq!(judge["tokens"], 720, "{report}");
+    assert_eq!(judge["delivered"]["useful"], 1, "{report}");
+    assert_eq!(judge["prompts_with_a_useful_record"], 1.0, "{report}");
+    assert_eq!(judge["by_file_rule"]["file_used"]["useful"], 1, "{report}");
+    let args = std::fs::read_to_string(calls.join("args")).unwrap();
+    assert!(args.contains("sonnet"), "{args}");
+    let input = std::fs::read_to_string(calls.join("stdin")).unwrap();
+    assert!(
+        input.contains("the importer rejects the sdk_session_id column again"),
+        "{input}"
+    );
+    assert!(input.contains("sed -n 1,40p src/importer.rs"), "{input}");
+    assert!(input.contains("[1] tool #"), "{input}");
+}
+
+#[test]
 fn hooks_spell_a_binary_run_from_home_with_home_so_settings_move_between_machines() {
     let workspace = Workspace::new();
     let home = workspace.temp.path().join("shared-home");

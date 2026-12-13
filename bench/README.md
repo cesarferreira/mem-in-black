@@ -4,7 +4,10 @@
 `mib eval --replay <memory.sqlite3>` replays a Mem in Black store's real
 prompts through prompt recall, with the store cut back to each prompt, and
 reports how often a recalled record was used: a later tool call in that session
-named a file the record names. This benchmark asks
+named a file the record names. Add `--judge[=MODEL]` to have the summaries
+model grade each recalled record as useful, related or irrelevant to the prompt
+instead (one model call per prompt that got recall; `--sample` and `--offset`
+pick the prompts). This benchmark asks
 what users care about: does an agent that has Mem in Black memory finish
 follow-up work more often, and with fewer tokens, than the same agent with an
 empty memory?

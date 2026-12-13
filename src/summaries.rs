@@ -213,11 +213,7 @@ pub fn ask<T>(
     {
         return None;
     }
-    let result = match settings.provider {
-        Provider::Claude => claude(settings, system, input),
-        Provider::Openai => openai(settings, system, input),
-    }
-    .and_then(|(text, tokens)| parse(&text, tokens));
+    let result = complete(settings, system, input).and_then(|(text, tokens)| parse(&text, tokens));
     let status = match &result {
         Ok(_) => json!({"model": settings.model, "last_success_at": now()}),
         Err(error) => {
@@ -244,6 +240,15 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())
+}
+
+/// One model call with no backoff or status file: the answer text and the
+/// tokens it used.
+pub fn complete(settings: &Settings, system: &str, input: &str) -> Result<(String, i64)> {
+    match settings.provider {
+        Provider::Claude => claude(settings, system, input),
+        Provider::Openai => openai(settings, system, input),
+    }
 }
 
 /// The model's answer text and the tokens the call used.
