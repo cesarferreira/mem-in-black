@@ -185,7 +185,9 @@ Create `bench/tasks/<group>-<name>/` with:
   contain the remembered facts.
 - `check.sh`: runs in the agent's repo, exit 0 on success, never shown to the
   agent. Fail if the agent edited the tests (`git diff --quiet "$root" -- test.js`
-  with `root` as the first commit, set at the top of the file).
+  with `root` as the first commit, set at the top of the file). Where the task
+  invites a regression test, allow added lines and fail only on changed or
+  removed ones, as `control-sum` does.
 - `solution.sh`: a reference solution, applied to the repo. Only `--validate`
   uses it.
 - `search.txt`: what a person would type into `mib search` to find the earlier
