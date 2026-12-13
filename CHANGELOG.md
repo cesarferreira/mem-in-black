@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.0] - 2026-12-13
+
+### 🚀 Features
+
+- Make install use the release recipe
+- Mib eval --replay --judge grades recalled records with a model ([#46](https://github.com/cesarferreira/mem-in-black/issues/46))
+
+### 🐛 Bug Fixes
+
+- *(bench)* Stop failing agents that add a regression test or drop an unquoted full stop ([#47](https://github.com/cesarferreira/mem-in-black/issues/47))
+
+### 📚 Documentation
+
+- Publish the task benchmark results and link them from the README ([#48](https://github.com/cesarferreira/mem-in-black/issues/48))
 ## [0.6.0] - 2026-12-10
 
 ### 🚀 Features
